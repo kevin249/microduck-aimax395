@@ -1,0 +1,6 @@
+.venv/
+.python/
+.upstream/
+runs/
+__pycache__/
+.pytest_cache/

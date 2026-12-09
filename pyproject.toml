@@ -1,0 +1,21 @@
+[project]
+name = "microduck-tiny-sonic"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "numpy==2.4.6",
+  "mujoco==3.10.0",
+  "onnx==1.21.0",
+  "onnxruntime==1.24.4",
+  "better-actuator-models",
+]
+
+[dependency-groups]
+dev = ["pytest==9.0.2"]
+
+[tool.uv.sources]
+better-actuator-models = {git = "https://github.com/Rhoban/bam.git", rev = "7aa9bb8c2d6d926fb60972e3de121893a3d7d6ec"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
