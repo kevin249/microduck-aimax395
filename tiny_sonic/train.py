@@ -64,23 +64,25 @@ def digest_clips(clips):
     return h.hexdigest()
 
 
-def train(env, clips, output, *, updates, horizon, minibatch, seed, resume=None, init=None, lr=3e-4):
+def train(env, clips, output, *, updates, horizon, minibatch, seed, resume=None, init=None, lr=3e-4,
+          agent_factory=Agent, layout=LAYOUT, action_limit=ACTION_LIMIT, fingerprint=None):
     if updates < 1 or horizon < 2 or minibatch < 2:
         raise ValueError("positive updates, horizon >= 2, minibatch >= 2 required")
     torch.manual_seed(seed)
     d = env.device
     if d.type == "cpu":
         torch.set_num_threads(1)
-    agent = Agent().to(d)
+    agent = agent_factory().to(d)
     if not 0 < lr <= .01 or (init and resume):
         raise ValueError("invalid learning rate or combined --init/--resume")
     opt = torch.optim.Adam(agent.parameters(), lr=lr)
-    fingerprint = digest_clips(clips)
+    if fingerprint is None:
+        fingerprint = digest_clips(clips)
     start = 0
     imitation_rounds = 0
     if init or resume:
         ckpt = torch.load(init or resume, map_location=d, weights_only=True)
-        if ckpt["layout"] != LAYOUT or ckpt["clips_sha256"] != fingerprint:
+        if ckpt["layout"] != layout or ckpt["clips_sha256"] != fingerprint:
             raise ValueError("checkpoint does not match layout and ordered training clips")
         agent.load_state_dict(ckpt["agent"])
         imitation_rounds = ckpt.get("imitation_rounds", 0)
@@ -97,7 +99,7 @@ def train(env, clips, output, *, updates, horizon, minibatch, seed, resume=None,
                 x, c = env.obs(), env.critic()
                 dist = agent.distribution(x)
                 latent = dist.sample()
-                reward, done = env.step(ACTION_LIMIT * latent.tanh())
+                reward, done = env.step(action_limit * latent.tanh())
                 ob.append(x); cr.append(c); raw.append(latent); lp.append(dist.log_prob(latent).sum(-1))
                 va.append(agent.value(c)); rw.append(reward); dn.append(done)
             bootstrap = agent.value(env.critic())
@@ -132,8 +134,8 @@ def train(env, clips, output, *, updates, horizon, minibatch, seed, resume=None,
                   f"done={torch.cat(dn).sum().item()}, {time.monotonic()-t0:.2f}s", flush=True)
         if (it + 1) % 50 == 0 or it == start + updates - 1:
             tmp = output.with_suffix(output.suffix + ".tmp")
-            torch.save(dict(layout=LAYOUT, clips_sha256=fingerprint, seed=seed, updates=it+1,
-                            horizon=horizon, minibatch=minibatch, envs=env.physics.count, imitation_rounds=imitation_rounds,
+            torch.save(dict(layout=layout, clips_sha256=fingerprint, seed=seed, updates=it+1,
+                            horizon=horizon, minibatch=minibatch, envs=env.count, imitation_rounds=imitation_rounds,
                             agent=agent.state_dict(), optimizer=opt.state_dict()), tmp)
             tmp.replace(output)
 

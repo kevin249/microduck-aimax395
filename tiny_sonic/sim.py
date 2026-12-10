@@ -1,6 +1,7 @@
 """Independent CPU MuJoCo + official BAM. Also used to record seed references."""
 import math
 import sys
+import time
 
 import mujoco as mj
 import numpy as np
@@ -173,6 +174,7 @@ def replay(body, clip, infer, viewer=None):
     steps = 0
     fallen = False
     for k in range(len(clip.frames)):
+        frame_start = time.monotonic() if viewer is not None else None
         q = body.data.qpos[body.qadr]
         tracks.append(float(q[HEAD] - HOME[HEAD]))
         err.append(abs(tracks[-1] - float(clip.at(k)[HEAD])))
@@ -186,6 +188,9 @@ def replay(body, clip, infer, viewer=None):
             if not viewer.is_running():
                 break
             viewer.sync()
+            wait = DT - (time.monotonic() - frame_start)
+            if wait > 0:
+                time.sleep(wait)
         if body.fallen():
             fallen = True
             break

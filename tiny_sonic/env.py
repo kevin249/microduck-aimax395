@@ -124,6 +124,7 @@ class TrackingEnv:
         self.physics = physics
         self.device = physics.ids.device
         self.ids = physics.ids
+        self.count = physics.count
         d, n = self.device, physics.count
         self.rng = torch.Generator(device=d).manual_seed(seed)
         lengths = [len(c.frames) for c in clips]

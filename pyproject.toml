@@ -13,6 +13,9 @@ dependencies = [
 [dependency-groups]
 dev = ["pytest==9.0.2"]
 
+[project.optional-dependencies]
+mocap = ["scipy==1.17.1"]
+
 [tool.uv.sources]
 better-actuator-models = {git = "https://github.com/Rhoban/bam.git", rev = "7aa9bb8c2d6d926fb60972e3de121893a3d7d6ec"}
 
