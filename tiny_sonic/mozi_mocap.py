@@ -76,6 +76,38 @@ def _sole_height(data, soles):
                for geom, vertices in soles)
 
 
+def _sole_points(data, sole):
+    geom, vertices = sole
+    return vertices @ data.geom_xmat[geom].reshape(3, 3).T + data.geom_xpos[geom]
+
+
+def _step_bounds(model, steps):
+    center, extent = model.geom_pos[steps], model.geom_size[steps]
+    return center[:, :2] - extent[:, :2], center[:, :2] + extent[:, :2], center[:, 2] + extent[:, 2]
+
+
+def _reference_step_index(points, low, high, top, tolerance=.008):
+    """Return a platform index, -1 for floor, or None for an unmatched sole."""
+    sole_z = points[:, 2].min()
+    sole_xy = points[points[:, 2] <= sole_z + .004, :2]
+    covered = ((sole_xy[:, None] >= low) & (sole_xy[:, None] <= high)).all(axis=-1)
+    steps = covered.any(axis=0) & (np.abs(top - sole_z) <= tolerance)
+    if steps.any():
+        highest = steps & (top == top[steps].max())
+        return int(np.argmax(covered.sum(axis=0) * highest))
+    if sole_z <= tolerance and (~covered.any(axis=1)).any():
+        return -1
+    return None
+
+
+def _reference_step_surface(points, low, high, top, tolerance=.008):
+    """Return the intended support height, or None when no surface matches."""
+    index = _reference_step_index(points, low, high, top, tolerance)
+    if index is None:
+        return None
+    return 0. if index < 0 else float(top[index])
+
+
 def _retarget(model, loaders, motion, first, stop):
     data = mj.MjData(model)
     root = model.joint("trunk_freejoint").qposadr.item()

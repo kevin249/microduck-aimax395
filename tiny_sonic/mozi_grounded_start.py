@@ -8,13 +8,14 @@ from pathlib import Path
 
 import mujoco as mj
 import numpy as np
+from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 import torch
 
-from .mozi_mocap import _sole, _sole_height
+from .mozi_mocap import _reference_step_surface, _sole, _sole_height, _sole_points, _step_bounds
 from .mozi_mocap_reference import CONTROL_HZ
 from .mozi_mocap_train import (LIMIT, LocalEpisode, build_local_commands, load_clips,
-                               prepare_local_commands)
+                               planned_ground_mask, prepare_local_commands)
 from .mozi_start_study import _init, _measure, _normal_load
 from .mozi_tracking_study import GATES
 from .mozi_walk_reference import LEG_JOINTS
@@ -37,6 +38,17 @@ def grounded_pose(scene, pose, support):
     data.qpos[:] = pose
     mj.mj_kinematics(model, data)
     targets = data.site_xpos[scene.sites].copy()
+    original_site_heights = targets[:, 2].copy()
+    support_planes = np.zeros(len(soles))
+    steps = scene.support_geoms[1:]
+    if steps:
+        bounds = _step_bounds(model, steps)
+        for side, sole in enumerate(soles):
+            plane = _reference_step_surface(_sole_points(data, sole), *bounds, tolerance=.035)
+            if plane is not None:
+                support_planes[side] = plane
+    lowest_support = float(support_planes[support].min())
+    highest_support = float(support_planes[support].max())
     heading = data.xmat[scene.trunk].reshape(3, 3)[:, 0]
     yaw = float(np.arctan2(heading[1], heading[0]))
     upright = Rotation.from_euler("z", yaw)
@@ -44,7 +56,12 @@ def grounded_pose(scene, pose, support):
     foot_yaw = np.arctan2(foot_axes[:, 1, 0], foot_axes[:, 0, 0])
     relative = np.arctan2(np.sin(foot_yaw - yaw), np.cos(foot_yaw - yaw))
     orientation = Rotation.from_euler("z", (yaw + np.clip(relative, -.40, .40))[:, None]).as_matrix()
-    targets[:, 2] = floor_to_site + np.where(support, -.0007, .024)
+    targets[:, 2] = support_planes + floor_to_site + np.where(support, -.0007, .024)
+    if steps:
+        # Preserve swing clearance when the recorded foot is above a step.
+        swing = ~support
+        swing_limit = highest_support + floor_to_site[swing] + .065
+        targets[swing, 2] = np.maximum(targets[swing, 2], np.minimum(original_site_heights[swing], swing_limit))
     centers = np.array([data.geom_xpos[geom, :2] for geom in scene.feet])
     com_target = centers[support].mean(axis=0)
 
@@ -54,8 +71,8 @@ def grounded_pose(scene, pose, support):
     qids = np.r_[:3, model.jnt_qposadr[ids]]
     dofs = np.r_[:3, model.jnt_dofadr[ids]]
     limits = model.jnt_range[ids]
-    lower = np.r_[[-np.inf, -np.inf, .145], limits[:, 0]]
-    upper = np.r_[[np.inf, np.inf, .206], limits[:, 1]]
+    lower = np.r_[[-np.inf, -np.inf, lowest_support + .145], limits[:, 0]]
+    upper = np.r_[[np.inf, np.inf, highest_support + .206], limits[:, 1]]
     prior = qpos[qids].copy()
     reg = np.r_[[.012, .012, .024], [.0007] * 12]
     jac = np.empty((14, len(dofs)))
@@ -86,29 +103,96 @@ def grounded_pose(scene, pose, support):
         qpos[qids] = update
     data.qpos[:] = qpos
     mj.mj_kinematics(model, data)
-    height = min(_sole_height(data, (sole,)) for sole, chosen in zip(soles, support, strict=True) if chosen)
+    height = min(_sole_height(data, (sole,)) - plane
+                 for sole, chosen, plane in zip(soles, support, support_planes, strict=True) if chosen)
     qpos[2] += np.clip(-.0007 - height, -.012, .012)
+    if highest_support - lowest_support > .035:
+        qpos = _mixed_support_pose(scene, qpos, soles, qids, support, support_planes, targets, limits)
     return qpos
 
 
-def startup_reference(scene, clip, start):
+def _mixed_support_pose(scene, pose, soles, qids, support, planes, targets, limits):
+    """Fit both soles on separate surfaces without forcing a level trunk."""
+    model = scene.model
+    data = mj.MjData(model)
+    initial = pose[qids]
+    orientation = Rotation.from_quat(pose[3:7], scalar_first=True)
+    base = np.r_[initial[:3], np.zeros(3), initial[3:]]
+    lower = np.r_[initial[:3] - [.05, .05, .055], [-.32, -.32, -.22], limits[:, 0]]
+    upper = np.r_[initial[:3] + [.05, .05, .09], [.32, .32, .22], limits[:, 1]]
+    leg_indices = qids[3:]
+    physical = pose.copy()
+
+    def residual(values):
+        physical[:3] = values[:3]
+        physical[3:7] = (Rotation.from_rotvec(values[3:6]) * orientation).as_quat(scalar_first=True)
+        physical[leg_indices] = values[6:]
+        data.qpos[:] = physical
+        mj.mj_forward(model, data)
+        sole_z = np.array([_sole_height(data, (sole,)) for sole in soles])
+        gap = sole_z - planes
+        feet = data.site_xpos[scene.sites]
+        tilt = data.site_xmat[scene.sites].reshape(len(soles), 3, 3)[:, :2, 2]
+        pair = data.contact.geom[:data.ncon]
+        self_contact = (model.geom_bodyid[pair] != 0).all(axis=1)
+        self_penetration = np.maximum(-data.contact.dist[:data.ncon][self_contact] - .001, 0.)
+        return np.r_[16. * (gap[support] + .0007), 2.6 * (feet[:, :2] - targets[:, :2]).ravel(),
+                     .45 * tilt[support].ravel(), 4. * np.linalg.norm(self_penetration), .025 * (values - base)]
+
+    original_error = np.linalg.norm(residual(base)[:int(support.sum())])
+    if original_error <= .025:
+        return pose
+    result = least_squares(residual, np.clip(base, lower + 1e-7, upper - 1e-7), bounds=(lower, upper),
+                           max_nfev=80, ftol=1e-5)
+    if np.linalg.norm(residual(result.x)[:int(support.sum())]) >= original_error:
+        return pose
+    bounds = _step_bounds(model, scene.support_geoms[1:])
+    for side in np.flatnonzero(support):
+        plane = _reference_step_surface(_sole_points(data, soles[side]), *bounds, tolerance=.006)
+        if plane != planes[side]:
+            return pose
+    return physical.copy()
+
+
+def startup_reference(scene, clip, start, ramp=False):
     """Blend a feasible first pose into the existing reference at the original clock rate."""
+    if clip.ground_contacts is not None and clip.ground_contacts[start].any():
+        return clip
     pose = grounded_pose(scene, clip.qpos[start], clip.stance[start])
     end = min(start + BLEND_TICKS + 1, len(clip.qpos))
     base = clip.qpos[start:end].astype(np.float64)
     target = base.copy()
     elapsed = np.arange(len(base)) / BLEND_TICKS
     fade = 1. - (3. - 2. * elapsed) * elapsed**2
-    target[:, :3] += fade[:, None] * (pose[:3] - base[0, :3])
     ref = Rotation.from_quat(base[:, 3:7], scalar_first=True)
-    offset = Rotation.from_quat(pose[3:7], scalar_first=True) * ref[0].inv()
+    initial_ref = ref[0]
+    if ramp:
+        support = clip.stance[start:end]
+        changes = np.flatnonzero(np.any(support[1:] != support[:-1], axis=1))
+        # Rejoin the original clock before the first support event. Its frame and all
+        # later contact intervals stay fixed. The ramp starts at zero reference speed.
+        count = int(changes[0]) + 1 if len(changes) else len(base) - 1
+        ticks = np.arange(count + 1)
+        fraction = ticks / count
+        source = ticks - ticks * (1. - fraction)**3
+        lower = source.astype(int)
+        upper = np.minimum(lower + 1, count)
+        alpha = (source - lower)[:, None]
+        target[:count + 1] = base[lower] + alpha * (base[upper] - base[lower])
+        step = (ref[lower].inv() * ref[upper]).as_rotvec()
+        target[:count + 1, 3:7] = (ref[lower] * Rotation.from_rotvec(alpha * step)).as_quat(scalar_first=True)
+        ref = Rotation.from_quat(target[:, 3:7], scalar_first=True)
+    target[:, :3] += fade[:, None] * (pose[:3] - base[0, :3])
+    offset = Rotation.from_quat(pose[3:7], scalar_first=True) * initial_ref.inv()
     rot = Rotation.from_rotvec(fade[:, None] * offset.as_rotvec()) * ref
     target[:, 3:7] = rot.as_quat(scalar_first=True)
-    target[:, 7:] = np.clip(base[:, 7:] + fade[:, None] * (pose[7:] - base[0, 7:]),
+    target[:, 7:] = np.clip(target[:, 7:] + fade[:, None] * (pose[7:] - base[0, 7:]),
                             scene.model.jnt_range[1:, 0], scene.model.jnt_range[1:, 1])
     linear = np.gradient(target[:, np.r_[:3, 7:26]], 1 / CONTROL_HZ, axis=0)
     omega = (rot[:-1].inv() * rot[1:]).as_rotvec() * CONTROL_HZ
     vel_block = np.c_[linear[:, :3], np.vstack([omega, omega[-1]]), linear[:, 3:]]
+    if ramp:
+        vel_block[0] = 0.
     poses, vel, up, cmd = clip.qpos.copy(), clip.qvel.copy(), clip.up.copy(), clip.local_command.copy()
     poses[start:end], vel[start:end], up[start:end] = target, vel_block, rot.as_matrix()[:, 2, :]
     # Leave the first unmodified boundary derivative in place.
@@ -128,11 +212,26 @@ def _reset_grounded(body, clip, start):
     return body.observation()
 
 
-def _score(scene, actor, original, case, repair, evidence, episode_cls=LocalEpisode, action_fn=None):
+def _unplanned_body_contact(scene, body, permitted):
+    contacts = body.data.contact.geom[:body.data.ncon]
+    terrain = np.isin(contacts, scene.support_geoms)
+    floor_contacts = contacts[terrain.any(axis=1)]
+    allowed = np.isin(floor_contacts, [*scene.support_geoms, *scene.feet])
+    flat = (floor_contacts == scene.floor).any(axis=1)[:, None]
+    allowed |= flat & permitted[floor_contacts]
+    return not allowed.all()
+
+
+def _score(scene, actor, original, case, repair, evidence, episode_cls=LocalEpisode, action_fn=None,
+           on_step=None, stop_on_fall=False, startup_ramp=False, control_reference=None, restore_start=None):
     start, stop = case["start"], case["stop"]
-    clip = startup_reference(scene, original, start) if repair else original
+    nominal = original if control_reference is None else control_reference
+    initial_tick = 0 if restore_start is not None else start
+    clip = startup_reference(scene, nominal, initial_tick, ramp=startup_ramp) if repair else nominal
     body = episode_cls(scene)
     obs = _reset_grounded(body, clip, start) if repair else body.reset(clip, start)
+    if restore_start is not None:
+        obs = restore_start(body)
     soles = tuple(_sole(scene.model, side) for side in SIDES)
     initial = _measure(scene, body, soles)
     poses = [body.data.qpos.copy()]
@@ -140,8 +239,12 @@ def _score(scene, actor, original, case, repair, evidence, episode_cls=LocalEpis
     stop_speed = []
     first_fall = first_route = None
     falls = drift = 0
+    planned_ground = planned_ground_mask(scene, original)
+    planned_frames = matched_frames = 0
     numeric = False
     loaded_feet = [_normal_load(scene, body)]
+    if on_step is not None:
+        on_step(body, loaded_feet[-1])
     for t in range(start + 1, stop + 1):
         action = (LIMIT * actor.actor(torch.from_numpy(obs)).tanh().numpy()
                   if action_fn is None else action_fn(body, obs))
@@ -150,13 +253,28 @@ def _score(scene, actor, original, case, repair, evidence, episode_cls=LocalEpis
             numeric = True
             break
         loaded_feet.append(_normal_load(scene, body))
+        if on_step is not None:
+            on_step(body, loaded_feet[-1])
         # Score against the unmodified held-out reference, including the first 0.4 s.
         reference = original.qpos[t]
         distance = np.linalg.norm(body.data.qpos[:3] - reference[:3])
         q_error = np.mean((body.data.qpos[scene.qids] - reference[scene.qids]) ** 2)
         up = body.data.xmat[scene.trunk, 6:9]
-        down = (stats[2] or body.data.qpos[2] < max(.09, reference[2] - .08)
-                or (up[2] < .45 and original.up[t, 2] > .62))
+        grounded_phase = (planned_ground is not None and reference[2] < .15
+                          and planned_ground[max(0, t - 5):t + 6].any())
+        planned_contact = planned_ground is not None and planned_ground[t].any()
+        if grounded_phase or planned_contact:
+            if planned_contact:
+                planned_frames += 1
+                contacts = body.data.contact.geom[:body.data.ncon]
+                flat = contacts[(contacts == scene.floor).any(axis=1)]
+                matched_frames += bool(planned_ground[t, flat].any())
+            down = (_unplanned_body_contact(scene, body, planned_ground[t])
+                    or body.data.qpos[2] < max(.025, reference[2] - .045)
+                    or np.dot(up, original.up[t]) < .65)
+        else:
+            down = (stats[2] or body.data.qpos[2] < max(.09, reference[2] - .08)
+                    or (up[2] < .45 and original.up[t, 2] > .62))
         falls = falls + 1 if down else 0
         drift = drift + 1 if distance > .30 else 0
         if first_fall is None and falls >= 6:
@@ -172,6 +290,8 @@ def _score(scene, actor, original, case, repair, evidence, episode_cls=LocalEpis
                 stop_speed.append(np.linalg.norm(body.data.qvel[:2]))
         if evidence:
             poses.append(body.data.qpos.copy())
+        if stop_on_fall and first_fall is not None:
+            break
         obs = body.observation()
     steps = body.tick - start - int(numeric)
     means = totals / max(1, steps)
@@ -193,7 +313,7 @@ def _score(scene, actor, original, case, repair, evidence, episode_cls=LocalEpis
     expected = original.stance[start:start + len(actual)]
     before_down = (max(1, round(first_fall * CONTROL_HZ) - 5) if first_fall is not None else len(actual))
     early = expected[:before_down]
-    nominal_loaded = float(np.sum(early & actual[:before_down]) / early.sum())
+    nominal_loaded = float(np.sum(early & actual[:before_down]) / early.sum()) if early.any() else None
     transfers = np.argwhere(expected[1:] & ~expected[:-1])
     first_transfer = None
     if len(transfers):
@@ -212,6 +332,8 @@ def _score(scene, actor, original, case, repair, evidence, episode_cls=LocalEpis
                   joint_rmse_rad=float(means[4] ** .5), speed_gate_m_s=float(speed_gate),
                   yaw_gate_rad_s=float(yaw_gate), stop_speed_m_s=float(np.mean(stop_speed)) if stop_speed else None,
                   prefall_stance_load=nominal_loaded, first_transfer=first_transfer)
+    if planned_ground is not None:
+        result.update(expected_ground_support_frames=planned_frames, matched_ground_support_frames=matched_frames)
     return result, np.asarray(poses)
 
 

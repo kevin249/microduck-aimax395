@@ -24,9 +24,11 @@ LAYOUT = "mozi-lafan1-load-v1"
 OBS = LOCAL_OBS + 12
 
 
-class LoadEpisode(LocalEpisode):
-    def __init__(self, scene):
-        super().__init__(scene)
+class SupportRewardEpisode(LocalEpisode):
+    """Use support forces for training while retaining the local actor observation."""
+
+    def __init__(self, scene, **kwargs):
+        super().__init__(scene, **kwargs)
         self.weight = scene.model.body_mass.sum() * abs(scene.model.opt.gravity[2])
         self.load_state = None
 
@@ -47,19 +49,6 @@ class LoadEpisode(LocalEpisode):
         relative = np.einsum("fji,fj->fi", foot_frames, offsets)[:, :2]
         return _normal_load(self.scene, self) / self.weight, relative, frame, offsets[:, :2]
 
-    def observation(self):
-        local = super().observation()
-        self.load_state = self._support_state()
-        force, relative, frame, _ = self.load_state
-        stance = self.clip.stance
-        t = self.tick
-        next_support = stance[min(t + 5, len(stance) - 1)]
-        load = np.clip(force * 1.5, 0., 4.)
-        center = (self.data.subtree_com[self.scene.trunk] - self.data.qpos[:3]) @ frame
-        extra = np.r_[load, relative.ravel() / .10, next_support, center / .10,
-                      np.clip(force.sum(), 0., 3.)]
-        return np.r_[local, np.clip(extra, -8., 8.)].astype(np.float32)
-
     def step(self, action, assistance=0., training=False):
         reward, failure, stats = super().step(action, assistance, training)
         if stats is None or failure is not None:
@@ -79,6 +68,21 @@ class LoadEpisode(LocalEpisode):
         capture_error = np.linalg.norm(a + u * segment)
         balance_reward = np.exp(-150 * max(0., capture_error - .035) ** 2)
         return float(reward + .58 * support_reward + .42 * balance_reward), failure, stats
+
+
+class LoadEpisode(SupportRewardEpisode):
+    def observation(self):
+        local = super().observation()
+        self.load_state = self._support_state()
+        force, relative, frame, _ = self.load_state
+        stance = self.clip.stance
+        t = self.tick
+        next_support = stance[min(t + 5, len(stance) - 1)]
+        load = np.clip(force * 1.5, 0., 4.)
+        center = (self.data.subtree_com[self.scene.trunk] - self.data.qpos[:3]) @ frame
+        extra = np.r_[load, relative.ravel() / .10, next_support, center / .10,
+                      np.clip(force.sum(), 0., 3.)]
+        return np.r_[local, np.clip(extra, -8., 8.)].astype(np.float32)
 
 
 def _crop(clip, start, stop):

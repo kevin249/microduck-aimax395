@@ -10,8 +10,11 @@ from scipy.ndimage import gaussian_filter1d
 import torch
 
 from .mozi_mocap_reference import CONTROL_HZ
+from .mozi_bam import ACTUATORS, describe_actuator
+from .mozi_flex import MODES, case_seed, describe_flex
 from .mozi_mocap_train import (CONTACT_OBS, LIMIT, LOCAL_LAYOUT, LOCAL_OBS, OBS, STANCE_LAYOUT,
-                               Agent, Episode, LocalEpisode, Scene, load_clips, prepare_local_commands)
+                               TINY_SONIC_LAYOUT, Episode, LocalEpisode, Scene, agent_factory, load_clips,
+                               prepare_local_commands)
 from .mozi_walk_reference import _spans
 from .upstream import pinned
 
@@ -75,25 +78,28 @@ def freeze(train_clips, holdout_clips, train_digest, holdout_digest, path):
 _state = None
 
 
-def _init(upstream, clips, checkpoints):
+def _init(upstream, clips, checkpoints, plastic_flex="rigid", flex_seed=42, actuator="position", contact_reset=False,
+          leg_command_speed=None):
     global _state
     agents = {}
     for name, checkpoint in checkpoints.items():
-        local = checkpoint["layout"] == LOCAL_LAYOUT
-        actor = Agent(LOCAL_OBS if local else OBS + CONTACT_OBS).eval()
+        local = checkpoint["layout"] in (LOCAL_LAYOUT, TINY_SONIC_LAYOUT)
+        actor = agent_factory(checkpoint["layout"], LOCAL_OBS if local else OBS + CONTACT_OBS)().eval()
         actor.load_state_dict(checkpoint["agent"])
         agents[name] = (actor, local)
-    _state = (Scene(upstream), {clip.name: clip for clip in clips}, agents)
+    _state = (Scene(upstream, actuator=actuator, contact_reset=contact_reset, leg_command_speed=leg_command_speed),
+              {clip.name: clip for clip in clips}, agents, plastic_flex, flex_seed)
 
 
 @torch.inference_mode()
 def _rollout(case):
-    scene, clips, agents = _state
+    scene, clips, agents, plastic_flex, flex_seed = _state
     clip = clips[case["clip"]]
     start, stop, phase = case["start"], case["stop"], case["phase"]
     results = {}
     for name, (agent, local) in agents.items():
-        body = LocalEpisode(scene) if local else Episode(scene)
+        cls = LocalEpisode if local else Episode
+        body = cls(scene, plastic_flex=plastic_flex, flex_seed=case_seed(flex_seed, clip.name, start))
         obs = body.reset(clip, start)
         first_fall = first_drift = None
         total = np.zeros(5)
@@ -140,6 +146,14 @@ def _rollout(case):
                              simulated_s=steps / CONTROL_HZ, local_speed_mae=float(means[0]),
                              yaw_rate_mae=float(means[1]), feet_mae_m=float(means[2]), route_mae_m=float(means[3]),
                              joint_rmse_rad=float(means[4] ** .5), stop_speed_mae=stop_speed)
+        if scene.leg_actuators is not None:
+            results[name]["command_slew"] = dict(peak_rad_s=body.command_speed_peak, clipped=body.command_slew_samples)
+        if body.reset_metrics is not None:
+            results[name]["contact_reset"] = body.reset_metrics
+        if body.drive is not None:
+            results[name]["actuator"] = body.drive.metrics()
+        if body.flex is not None:
+            results[name]["flex"] = body.flex.metrics()
     return dict(**case, modes=results)
 
 
@@ -170,7 +184,61 @@ def main():
     parser.add_argument("--checkpoint", type=Path, nargs="+")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--leg-command-speed", type=float)
+    parser.add_argument("--sole-targets", type=Path)
+    parser.add_argument("--reset-from-targets", action="store_true")
+    parser.add_argument("--quiet-legs", action="store_true")
+    parser.add_argument("--stop-preview", action="store_true")
+    parser.add_argument("--transfer-lead", type=int, choices=range(7), default=0)
+    parser.add_argument("--contact-reset", action="store_true")
+    parser.add_argument("--actuator", choices=ACTUATORS, default="position")
+    parser.add_argument("--plastic-flex", choices=MODES, default="rigid")
+    parser.add_argument("--flex-seed", type=int, default=42)
+    parser.add_argument("--yaw-compensation", action="store_true")
+    parser.add_argument("--ankle-speed", action="store_true")
+    parser.add_argument("--still-heading", action="store_true", help="在静站时按实际脚向小幅修正髋偏航")
+    parser.add_argument("--stride-feedback", nargs="?", const="raw", choices=("raw", "upright", "speed", "phase"),
+                        help="upright 在参考倾斜时减弱慢走反馈，speed 额外补偿高速冲击，phase 按平衡状态提前摆腿")
+    parser.add_argument("--tilt-recovery", nargs="?", const="crouch", choices=("crouch", "step", "pitch"),
+                        help="屈膝恢复，可选 step 保留步幅或 pitch 修正前倾")
+    parser.add_argument("--swing-roll-feedback", action="store_true", help="实验性慢走侧倾纠偏，减速时渐出")
+    parser.add_argument("--brake-speed", action="store_true", help="在停步前同时补偿局部前向欠速")
+    parser.add_argument("--brake-balance", action="store_true", help="在减速停步时启用髋踝姿态反馈")
+    from .mozi_centroid_preview import add_centroid_argument
+    add_centroid_argument(parser)
+    parser.add_argument("--transfer-preview-radius", type=int, default=0, help="换脚速度预览半径，单位为控制帧，默认关闭")
+    parser.add_argument("--reduce-ankle-roll", action="store_true", help="前进时衰减双踝同向侧摆残差")
     args = parser.parse_args()
+    if args.stride_feedback and not args.brake_balance:
+        parser.error("--stride-feedback 需要 --brake-balance")
+    if args.tilt_recovery and not args.brake_balance:
+        parser.error("--tilt-recovery 需要 --brake-balance")
+    if args.swing_roll_feedback and not args.brake_balance:
+        parser.error("--swing-roll-feedback 需要 --brake-balance")
+    if args.brake_speed and not args.brake_balance:
+        parser.error("--brake-speed 需要 --brake-balance")
+    if args.brake_balance and not args.quiet_legs:
+        parser.error("--brake-balance 需要 --quiet-legs")
+    if args.centroid_preview and (args.transfer_preview_radius or not args.quiet_legs or args.actuator == "position"):
+        parser.error("质心预览需要 BAM 和 --quiet-legs，不能叠加换脚预览")
+    if args.transfer_preview_radius < 0 or (args.transfer_preview_radius and not args.quiet_legs):
+        parser.error("--transfer-preview-radius 需非负，启用时需要 --quiet-legs")
+    if args.reduce_ankle_roll and not args.quiet_legs:
+        parser.error("--reduce-ankle-roll 需要 --quiet-legs")
+    if args.still_heading and not args.quiet_legs:
+        parser.error("--still-heading 需要 --quiet-legs")
+    if args.ankle_speed and not args.quiet_legs:
+        parser.error("--ankle-speed 需要 --quiet-legs")
+    if args.yaw_compensation and not args.quiet_legs:
+        parser.error("--yaw-compensation 需要 --quiet-legs")
+    if (args.quiet_legs and not args.sole_targets) or ((args.transfer_lead or args.stop_preview) and not args.quiet_legs):
+        parser.error("--quiet-legs 需要 --sole-targets，预览控制需要 --quiet-legs")
+    if args.reset_from_targets and (not args.contact_reset or not args.sole_targets):
+        parser.error("--reset-from-targets 需要 --contact-reset 和 --sole-targets")
+    if args.leg_command_speed is not None and (not np.isfinite(args.leg_command_speed) or args.leg_command_speed <= 0):
+        parser.error("--leg-command-speed 须为有限正数")
+    if args.flex_seed < 0:
+        parser.error("flex seed must be nonnegative")
     train_clips, train_digest = load_clips(args.train_refs, 9)
     clips, holdout_digest = load_clips(args.holdout_refs, 3)
     if args.mode == "freeze":
@@ -187,21 +255,73 @@ def main():
     for path in args.checkpoint:
         state = torch.load(path, map_location="cpu", weights_only=True)
         if (state["clips_sha256"] != train_digest or state["seed"] != manifest["seed"]
-                or state["layout"] not in (STANCE_LAYOUT, LOCAL_LAYOUT)):
+                or state["layout"] not in (STANCE_LAYOUT, LOCAL_LAYOUT, TINY_SONIC_LAYOUT)):
             raise ValueError(f"checkpoint not from the proposed training split and seed: {path}")
         pairs[path.stem] = state
-    budgets = {name: state["envs"] * state["horizon"] * state["updates"] for name, state in pairs.items()}
+    imitation = {
+        name: dict(rounds=state["imitation_rounds"], source_updates=state["source_updates"],
+                   teacher_sha256=state["teacher_sha256"])
+        for name, state in pairs.items()
+        if state.get("updates") == 0 and state.get("imitation_rounds", 0) > 0
+    }
+    # 示教检查点只保存监督训练轮数，无法从中计算采样预算。
+    budgets = {
+        name: None if name in imitation else state["envs"] * state["horizon"] * state["updates"]
+        for name, state in pairs.items()
+    }
+    if imitation and len(pairs) > 1:
+        parser.error("示教检查点需要逐个验收，监督训练预算由训练记录单独核对")
     if len(set(budgets.values())) != 1:
         raise ValueError("checkpoints do not share a simulation sample budget")
     upstream = pinned("mozi_rl", args.upstream)
     prepare_local_commands(upstream, clips)
+    targets_hash = None
+    if args.sole_targets:
+        if any(s["layout"] not in (LOCAL_LAYOUT, TINY_SONIC_LAYOUT) for s in pairs.values()):
+            parser.error("sole targets require local tracking")
+        from .mozi_sole_targets import attach
+        targets_hash = attach(args.sole_targets, args.holdout_refs, clips, Scene(upstream),
+                              reset_from_targets=args.reset_from_targets)
+        if args.quiet_legs:
+            from .mozi_stance_control import prepare_stance_control
+            if args.centroid_preview:
+                from .mozi_centroid_preview import apply_preview
+                apply_preview(clips, Scene(upstream, actuator="bam").model, args.centroid_preview)
+            prepare_stance_control(clips, Scene(upstream).model, args.transfer_lead, args.stop_preview,
+                                   yaw_compensation=args.yaw_compensation, ankle_speed=args.ankle_speed,
+                                   swing_roll=args.swing_roll_feedback,
+                                   recovery=args.tilt_recovery,
+                                   stride_feedback=args.stride_feedback,
+                                   brake_speed=args.brake_speed,
+                                   brake_balance=args.brake_balance,
+                                   preview_radius=args.transfer_preview_radius,
+                                   still_heading=args.still_heading, reduce_roll=args.reduce_ankle_roll)
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
     with ProcessPoolExecutor(max_workers=args.workers, initializer=_init,
-                             initargs=(upstream, clips, pairs)) as pool:
+                             initargs=(upstream, clips, pairs, args.plastic_flex, args.flex_seed, args.actuator,
+                                       args.contact_reset, args.leg_command_speed)) as pool:
         results = list(pool.map(_rollout, manifest["windows"]))
     summary = summarize(results, pairs)
-    report = dict(manifest_sha256=sha256(raw).hexdigest(), budgets=budgets, summary=summary, windows=results)
+    report = dict(manifest_sha256=sha256(raw).hexdigest(), budgets=budgets, summary=summary, windows=results,
+                  targets_sha256=targets_hash, leg_command_speed=args.leg_command_speed,
+                  reset_from_targets=args.reset_from_targets,
+                  quiet_legs=args.quiet_legs, transfer_lead=args.transfer_lead,
+                  stop_preview=args.stop_preview, yaw_compensation=args.yaw_compensation,
+                  ankle_speed=args.ankle_speed,
+                  still_heading=args.still_heading,
+                  swing_roll_feedback=args.swing_roll_feedback,
+                  tilt_recovery=args.tilt_recovery,
+                  stride_feedback=args.stride_feedback,
+                  brake_speed=args.brake_speed,
+                  brake_balance=args.brake_balance,
+                  transfer_preview_radius=args.transfer_preview_radius,
+                  centroid_preview=args.centroid_preview,
+                  reduce_ankle_roll=args.reduce_ankle_roll,
+                  contact_reset=args.contact_reset, actuator=describe_actuator(upstream, args.actuator, args.flex_seed),
+                  flex=describe_flex(args.plastic_flex, args.flex_seed))
+    if imitation:
+        report["imitation_training"] = imitation
     args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary), flush=True)
 

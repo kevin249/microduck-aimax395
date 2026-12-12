@@ -47,9 +47,9 @@ def _normal_load(scene, body):
     loads = np.zeros(2)
     force = np.zeros(6)
     for i, c in enumerate(data.contact):
-        if c.geom1 == scene.floor:
+        if c.geom1 in scene.support_geoms:
             other = c.geom2
-        elif c.geom2 == scene.floor:
+        elif c.geom2 in scene.support_geoms:
             other = c.geom1
         else:
             continue
@@ -75,7 +75,7 @@ def _measure(scene, body, soles):
                 capped_joints=int(np.count_nonzero(np.abs(data.actuator_force) >= .995 * act_limit)))
 
 
-def _run(scene, clip, actor, start, stop, name, record=False):
+def _run(scene, clip, actor, start, stop, name, record=False, trace=False):
     model = scene.model
     torque = model.actuator_forcerange.copy()
     gain, bias = model.actuator_gainprm.copy(), model.actuator_biasprm.copy()
@@ -156,8 +156,9 @@ def _run(scene, clip, actor, start, stop, name, record=False):
             prefall_servo_saturation_frames=float(np.mean([row["capped_joints"] > 0 for row in early])),
             prefall_peak_torque_nm=max(row["max_abs_torque_nm"] for row in early),
         )
-        if record:
+        if record or trace:
             result["trace"] = timeline
+        if record:
             result["poses"] = poses
         return result
     finally:
@@ -167,10 +168,11 @@ def _run(scene, clip, actor, start, stop, name, record=False):
 
 
 @torch.inference_mode()
-def _diagnose(case):
+def _diagnose(case, trace=False):
     scene, clips, actor = _state
     clip = clips[case["clip"]]
-    runs = {v: _run(scene, clip, actor, case["start"], case["stop"], v) for v in VARIANTS}
+    runs = {v: _run(scene, clip, actor, case["start"], case["stop"], v,
+                    trace=trace and case["phase"] == "walk") for v in VARIANTS}
     return dict(**case, diagnostics=runs)
 
 
@@ -184,6 +186,7 @@ def main():
     cli.add_argument("out", type=Path)
     cli.add_argument("--upstream", type=Path, required=True)
     cli.add_argument("--workers", type=int, default=4)
+    cli.add_argument("--walk-trace", action="store_true", help="include per-tick walking diagnostics")
     args = cli.parse_args()
     _, train_digest = load_clips(args.train_refs, 9)
     clips, holdout_digest = load_clips(args.holdout_refs, 3)
@@ -201,7 +204,7 @@ def main():
     torch.set_num_interop_threads(1)
     with ProcessPoolExecutor(max_workers=args.workers, initializer=_init,
                              initargs=(upstream, clips, state["agent"])) as pool:
-        results = list(pool.map(_diagnose, manifest["windows"]))
+        results = list(pool.map(_diagnose, manifest["windows"], [args.walk_trace] * len(manifest["windows"])))
     for observed, original in zip(results, baseline["windows"], strict=True):
         if observed["diagnostics"]["original"]["first_fall_s"] != original["modes"]["b"]["first_fall_s"]:
             raise RuntimeError("original controller falls at a different time from the frozen report")

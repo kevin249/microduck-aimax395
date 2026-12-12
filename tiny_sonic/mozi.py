@@ -14,9 +14,36 @@ SCENE = "model/mjcf/scene_moziv1.1.xml"
 JOINT_COUNT = 19
 
 
-def position_scene(upstream, *, kp=32., torque_limit=2.):
+def position_scene(upstream, *, kp=32., torque_limit=2., support_platform=None, terrain_steps=()):
     spec = mj.MjSpec.from_file(str(upstream / SCENE))
     spec.option.integrator = mj.mjtIntegrator.mjINT_IMPLICITFAST
+    if support_platform is not None and terrain_steps:
+        raise ValueError("choose an isolated platform or ground-relative terrain steps")
+    if support_platform is not None:
+        # Keep the top as the controller's local ground plane and place the
+        # surrounding floor below it at the inferred platform height.
+        x, y = support_platform["center_xy_m"]
+        width, depth = support_platform["half_size_xy_m"]
+        height = support_platform["height_m"]
+        if not np.isfinite([x, y, width, depth, height]).all() or min(width, depth, height) <= 0:
+            raise ValueError("invalid finite support platform")
+        floor = spec.geom("floor")
+        floor.type = mj.mjtGeom.mjGEOM_BOX
+        floor.pos[:] = [x, y, -.5 * height]
+        floor.size[:] = [width, depth, .5 * height]
+        floor.material = ""
+        floor.rgba[:] = [.43, .60, .77, 1.]
+        spec.worldbody.add_geom(name="lower_floor", type=mj.mjtGeom.mjGEOM_PLANE,
+                                pos=[0., 0., -height], size=[0., 0., .05], material="groundplane")
+    for index, step in enumerate(terrain_steps):
+        x, y = step["center_xy_m"]
+        width, depth = step["half_size_xy_m"]
+        height = step["height_m"]
+        if not np.isfinite([x, y, width, depth, height]).all() or min(width, depth, height) <= 0:
+            raise ValueError("invalid ground-relative terrain step")
+        spec.worldbody.add_geom(name=f"terrain_step_{index}", type=mj.mjtGeom.mjGEOM_BOX,
+                                pos=[x, y, .5 * height], size=[width, depth, .5 * height],
+                                rgba=[.37, .56, .70, 1.])
     for actuator in spec.actuators:
         # A simple, torque-limited preview controller; policy replay uses MOZI's BAM instead.
         actuator.set_to_position(kp=kp, kv=.4)

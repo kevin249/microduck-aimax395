@@ -12,6 +12,22 @@ import pytest
 from tiny_sonic.upstream import ROOT, pinned
 
 
+def test_reference_platform_identity_and_floor():
+    from tiny_sonic.mozi_mocap import _reference_step_index, _reference_step_surface
+
+    low = np.array([[0., 0.], [.10, 0.]])
+    high = low + .10
+    top = np.array([.07, .07])
+    sole = np.array([[.09, .05, .07], [.11, .05, .071], [.12, .06, .07]])
+    assert _reference_step_index(sole, low, high, top) == 1
+    assert _reference_step_surface(sole, low, high, top) == .07
+    assert _reference_step_index(sole + [0., 0., .02], low, high, top) is None
+    assert _reference_step_index(sole - [0., 0., .07], low, high, top) is None
+    floor = sole - [.3, 0., .07]
+    assert _reference_step_index(floor, low, high, top) == -1
+    assert _reference_step_surface(floor, low, high, top) == 0.
+
+
 @pytest.fixture(scope="module")
 def upstream():
     if not (ROOT / ".upstream/mozi_rl").exists():

@@ -18,14 +18,27 @@ def mlp(*widths):
     return nn.Sequential(*layers[:-1])
 
 
-class Actor(nn.Module):
-    def __init__(self):
+class DualEncoder(nn.Module):
+    """Tiny SONIC 的本体和参考动作双编码器，共享解码器输出关节残差。"""
+
+    def __init__(self, prop_dim, motion_dim, action_dim):
         super().__init__()
-        self.prop = mlp(192, 128, 64, 32)
-        self.motion = mlp(85, 128, 64, 32)
-        self.decoder = mlp(64, 256, 256, 128, ACTION_DIM)
+        self.prop_dim = prop_dim
+        self.prop = mlp(prop_dim, 128, 64, 32)
+        self.motion = mlp(motion_dim, 128, 64, 32)
+        self.decoder = mlp(64, 256, 256, 128, action_dim)
         nn.init.uniform_(self.decoder[-1].weight, -0.002, 0.002)
         nn.init.zeros_(self.decoder[-1].bias)
+
+    def forward(self, obs):
+        prop = self.prop(obs[..., :self.prop_dim])
+        motion = self.motion(obs[..., self.prop_dim:])
+        return self.decoder(torch.cat((prop, motion), dim=-1))
+
+
+class Actor(DualEncoder):
+    def __init__(self):
+        super().__init__(192, 85, ACTION_DIM)
         # Fixed physical scaling: no changing running statistics during PPO updates.
         frame = [2.] * 3 + [1.] * 3 + [.25] * 14 + [4.] * 14 + [.25] * 14
         ref = [.25] * 14 + [.4, .4, 1.]
@@ -33,7 +46,7 @@ class Actor(nn.Module):
 
     def latent(self, obs):
         x = (obs / self.scale).clamp(-10, 10)
-        delta = self.decoder(torch.cat((self.prop(x[:, :192]), self.motion(x[:, 192:])), 1))
+        delta = super().forward(x)
         # Residual about the nearest reference. PPO learns corrective balance actions.
         ref = (obs[:, 192:206] / ACTION_LIMIT).clamp(-.95, .95)
         return .5 * ((1 + ref) / (1 - ref)).log() + delta
@@ -65,7 +78,8 @@ def digest_clips(clips):
 
 
 def train(env, clips, output, *, updates, horizon, minibatch, seed, resume=None, init=None, lr=3e-4,
-          agent_factory=Agent, layout=LAYOUT, action_limit=ACTION_LIMIT, fingerprint=None):
+          agent_factory=Agent, layout=LAYOUT, action_limit=ACTION_LIMIT, fingerprint=None, snapshot_every=0,
+          training_flex=None, training_actuator=None):
     if updates < 1 or horizon < 2 or minibatch < 2:
         raise ValueError("positive updates, horizon >= 2, minibatch >= 2 required")
     torch.manual_seed(seed)
@@ -88,9 +102,30 @@ def train(env, clips, output, *, updates, horizon, minibatch, seed, resume=None,
         imitation_rounds = ckpt.get("imitation_rounds", 0)
         if resume:
             opt.load_state_dict(ckpt["optimizer"])
+            # Keep Adam moments while honoring the requested rate for this run.
+            for group in opt.param_groups:
+                group["lr"] = lr
             start = int(ckpt["updates"])
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
+
+    def save(path, update):
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        torch.save(dict(layout=layout, clips_sha256=fingerprint, seed=seed, updates=update,
+                        horizon=horizon, minibatch=minibatch, envs=env.count, imitation_rounds=imitation_rounds,
+                        agent=agent.state_dict(), optimizer=opt.state_dict(),
+                        **({"training_actuator": training_actuator} if training_actuator else {}),
+                        **({"training_flex": training_flex} if training_flex else {})), tmp)
+        tmp.replace(path)
+
+    def snapshot(update):
+        path = output.with_name(f"{output.stem}-u{update:06d}{output.suffix}")
+        if path.exists():
+            raise FileExistsError(path)
+        save(path, update)
+
+    if snapshot_every and not resume:
+        snapshot(start)
     for it in range(start, start + updates):
         t0 = time.monotonic()
         ob, cr, raw, lp, va, rw, dn = ([] for _ in range(7))
@@ -133,11 +168,9 @@ def train(env, clips, output, *, updates, horizon, minibatch, seed, resume=None,
             print(f"update {it+1}: reward={torch.cat(rw).mean().item():.3f}, "
                   f"done={torch.cat(dn).sum().item()}, {time.monotonic()-t0:.2f}s", flush=True)
         if (it + 1) % 50 == 0 or it == start + updates - 1:
-            tmp = output.with_suffix(output.suffix + ".tmp")
-            torch.save(dict(layout=layout, clips_sha256=fingerprint, seed=seed, updates=it+1,
-                            horizon=horizon, minibatch=minibatch, envs=env.count, imitation_rounds=imitation_rounds,
-                            agent=agent.state_dict(), optimizer=opt.state_dict()), tmp)
-            tmp.replace(output)
+            save(output, it + 1)
+        if snapshot_every and ((it + 1) % snapshot_every == 0 or it == start + updates - 1):
+            snapshot(it + 1)
 
 
 def export(checkpoint, output):
