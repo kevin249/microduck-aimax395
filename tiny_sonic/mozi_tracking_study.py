@@ -10,17 +10,21 @@ from scipy.ndimage import gaussian_filter1d
 import torch
 
 from .mozi_mocap_reference import CONTROL_HZ
+from .mozi_gravity import checkpoint_load_model, configured, dynamic_gain, prepare_gravity, settings
+from .mozi_virtual_contact import LoadModel
 from .mozi_bam import ACTUATORS, describe_actuator
 from .mozi_flex import MODES, case_seed, describe_flex
-from .mozi_mocap_train import (CONTACT_OBS, LIMIT, LOCAL_LAYOUT, LOCAL_OBS, OBS, STANCE_LAYOUT,
-                               TINY_SONIC_LAYOUT, Episode, LocalEpisode, Scene, agent_factory, load_clips,
-                               prepare_local_commands)
+from .mozi_mocap_train import (CONTACT_OBS, FOOT_ERROR_DIM, FOOT_ERROR_LAYOUT, LIMIT, LOCAL_LAYOUT, LOCAL_OBS,
+                               OBS, ROUTE_ERROR_DIM, ROUTE_ERROR_LAYOUTS, STANCE_LAYOUT, TINY_SONIC_LAYOUT,
+                               Episode, LocalEpisode, Scene, agent_factory, load_clips, prepare_local_commands)
 from .mozi_walk_reference import _spans
+from .mozi_virtual_contact import ContactModel, checkpoint_contact_mode
 from .upstream import pinned
 
 
 TICKS = 200
 PHASES = ("walk", "stop", "turn")
+LOCAL_LAYOUTS = (LOCAL_LAYOUT, TINY_SONIC_LAYOUT, FOOT_ERROR_LAYOUT, *ROUTE_ERROR_LAYOUTS)
 GATES = dict(speed_m_s=.12, yaw_rad_s=.65, feet_m=.055, joint_rad=.35,
              route_mean_m=.12, relative_walk_speed=.55, relative_turn_yaw=.60,
              stop_speed_m_s=.08)
@@ -79,27 +83,44 @@ _state = None
 
 
 def _init(upstream, clips, checkpoints, plastic_flex="rigid", flex_seed=42, actuator="position", contact_reset=False,
-          leg_command_speed=None):
+          leg_command_speed=None, contact_model=None, load_model=None):
     global _state
     agents = {}
     for name, checkpoint in checkpoints.items():
-        local = checkpoint["layout"] in (LOCAL_LAYOUT, TINY_SONIC_LAYOUT)
-        actor = agent_factory(checkpoint["layout"], LOCAL_OBS if local else OBS + CONTACT_OBS)().eval()
+        layout = checkpoint["layout"]
+        local = layout in LOCAL_LAYOUTS
+        obs_size = LOCAL_OBS if local else OBS + CONTACT_OBS
+        if layout == FOOT_ERROR_LAYOUT:
+            obs_size += FOOT_ERROR_DIM
+        elif layout in ROUTE_ERROR_LAYOUTS:
+            obs_size += ROUTE_ERROR_DIM
+        actor = agent_factory(layout, obs_size)().eval()
         actor.load_state_dict(checkpoint["agent"])
-        agents[name] = (actor, local)
+        actor.step_turn = bool(checkpoint.get("training_actuator", {}).get("step_turn"))
+        mode = checkpoint_contact_mode(checkpoint, contact_model, actuator)
+        agents[name] = (actor, local, layout, mode, settings(checkpoint), checkpoint_load_model(checkpoint, load_model),
+                        dynamic_gain(checkpoint))
     _state = (Scene(upstream, actuator=actuator, contact_reset=contact_reset, leg_command_speed=leg_command_speed),
-              {clip.name: clip for clip in clips}, agents, plastic_flex, flex_seed)
+              {clip.name: clip for clip in clips}, agents, plastic_flex, flex_seed, contact_model)
 
 
 @torch.inference_mode()
 def _rollout(case):
-    scene, clips, agents, plastic_flex, flex_seed = _state
-    clip = clips[case["clip"]]
+    scene, clips, agents, plastic_flex, flex_seed, contact_model = _state
     start, stop, phase = case["start"], case["stop"], case["phase"]
     results = {}
-    for name, (agent, local) in agents.items():
+    for name, (agent, local, layout, contact_observation, control, load_model, strength) in agents.items():
+        clip = configured(clips[case["clip"]], control, load_model, strength)
+        if not agent.step_turn:
+            clip.step_turn = None
+        elif clip.step_turn is None:
+            raise ValueError("分步转身检查点缺少对应的控制参考")
         cls = LocalEpisode if local else Episode
         body = cls(scene, plastic_flex=plastic_flex, flex_seed=case_seed(flex_seed, clip.name, start))
+        body.observe_foot_error = layout == FOOT_ERROR_LAYOUT
+        body.observe_route_error = layout in ROUTE_ERROR_LAYOUTS
+        body.contact_observation = contact_observation
+        body.contact_model = contact_model
         obs = body.reset(clip, start)
         first_fall = first_drift = None
         total = np.zeros(5)
@@ -150,6 +171,11 @@ def _rollout(case):
             results[name]["command_slew"] = dict(peak_rad_s=body.command_speed_peak, clipped=body.command_slew_samples)
         if body.reset_metrics is not None:
             results[name]["contact_reset"] = body.reset_metrics
+        if clip.step_turn is not None:
+            gate = body.turn_gate
+            results[name]["step_turn"] = dict(delayed_ticks=gate.delayed, confirmed=gate.confirmed,
+                                                expired=gate.expired,
+                                                active_ticks=int(clip.step_turn.active[start+1:stop+1].sum()))
         if body.drive is not None:
             results[name]["actuator"] = body.drive.metrics()
         if body.flex is not None:
@@ -182,7 +208,10 @@ def main():
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--upstream", type=Path)
     parser.add_argument("--checkpoint", type=Path, nargs="+")
+    parser.add_argument("--study-seed", type=int, help="复验该随机种子的检查点，使用同一套冻结留出窗口")
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--load-model", type=Path, help="动态补偿使用的连续载荷回归模型")
+    parser.add_argument("--contact-model", type=Path, help="虚拟触地策略使用的估计器权重")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--leg-command-speed", type=float)
     parser.add_argument("--sole-targets", type=Path)
@@ -251,11 +280,12 @@ def main():
     if (manifest["train_digest"], manifest["holdout_digest"], manifest["gates"]) != (
             train_digest, holdout_digest, GATES):
         raise ValueError("reference library or gates differ from the frozen study")
+    expected_seed = manifest["seed"] if args.study_seed is None else args.study_seed
     pairs = {}
     for path in args.checkpoint:
         state = torch.load(path, map_location="cpu", weights_only=True)
-        if (state["clips_sha256"] != train_digest or state["seed"] != manifest["seed"]
-                or state["layout"] not in (STANCE_LAYOUT, LOCAL_LAYOUT, TINY_SONIC_LAYOUT)):
+        if (state["clips_sha256"] != train_digest or state["seed"] != expected_seed
+                or state["layout"] not in (STANCE_LAYOUT, *LOCAL_LAYOUTS)):
             raise ValueError(f"checkpoint not from the proposed training split and seed: {path}")
         pairs[path.stem] = state
     imitation = {
@@ -273,11 +303,13 @@ def main():
         parser.error("示教检查点需要逐个验收，监督训练预算由训练记录单独核对")
     if len(set(budgets.values())) != 1:
         raise ValueError("checkpoints do not share a simulation sample budget")
+    contact_model = ContactModel.load(args.contact_model) if args.contact_model else None
+    contact_modes = {name: checkpoint_contact_mode(state, contact_model, args.actuator) for name, state in pairs.items()}
     upstream = pinned("mozi_rl", args.upstream)
     prepare_local_commands(upstream, clips)
     targets_hash = None
     if args.sole_targets:
-        if any(s["layout"] not in (LOCAL_LAYOUT, TINY_SONIC_LAYOUT) for s in pairs.values()):
+        if any(s["layout"] not in LOCAL_LAYOUTS for s in pairs.values()):
             parser.error("sole targets require local tracking")
         from .mozi_sole_targets import attach
         targets_hash = attach(args.sole_targets, args.holdout_refs, clips, Scene(upstream),
@@ -296,14 +328,35 @@ def main():
                                    brake_balance=args.brake_balance,
                                    preview_radius=args.transfer_preview_radius,
                                    still_heading=args.still_heading, reduce_roll=args.reduce_ankle_roll)
+    controls = {name: settings(state) for name, state in pairs.items()}
+    step_turn = {name: bool(state.get("training_actuator", {}).get("step_turn")) for name, state in pairs.items()}
+    if any(step_turn.values()):
+        from .mozi_step_turn import prepare_step_turn
+        if not (args.quiet_legs and args.leg_command_speed and args.sole_targets):
+            parser.error("分步转身需要足底目标、支撑控制和腿部限速")
+        scene = Scene(upstream)
+        for clip in clips:
+            prepare_step_turn(scene, clip, args.leg_command_speed)
+    load_model = LoadModel.load(args.load_model) if args.load_model else None
+    models = {name: checkpoint_load_model(state, load_model) for name, state in pairs.items()}
+    if any(control[0] and models[name] is None for name, control in controls.items()):
+        if args.actuator == "position":
+            parser.error("重力前馈复验需要 BAM")
+        prepare_gravity(Scene(upstream, actuator="bam"), clips, LIMIT)
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
     with ProcessPoolExecutor(max_workers=args.workers, initializer=_init,
                              initargs=(upstream, clips, pairs, args.plastic_flex, args.flex_seed, args.actuator,
-                                       args.contact_reset, args.leg_command_speed)) as pool:
+                                       args.contact_reset, args.leg_command_speed, contact_model, load_model)) as pool:
         results = list(pool.map(_rollout, manifest["windows"]))
     summary = summarize(results, pairs)
-    report = dict(manifest_sha256=sha256(raw).hexdigest(), budgets=budgets, summary=summary, windows=results,
+    report = dict(manifest_sha256=sha256(raw).hexdigest(), study_seed=expected_seed, budgets=budgets,
+                  summary=summary, windows=results,
+                  contact_observations=contact_modes, step_turn=step_turn,
+                  controls={k: dict(gravity_compensation=g, residual_scale=s, dynamic_gravity=models[k] is not None,
+                                    dynamic_gain=dynamic_gain(pairs[k]),
+                                    load_model_sha256=models[k].digest if models[k] else None)
+                            for k, (g,s) in controls.items()},
                   targets_sha256=targets_hash, leg_command_speed=args.leg_command_speed,
                   reset_from_targets=args.reset_from_targets,
                   quiet_legs=args.quiet_legs, transfer_lead=args.transfer_lead,

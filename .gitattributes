@@ -1,1 +1,5 @@
 * text=auto eol=lf
+tiny_sonic/assets/mozi_v2/*.stl binary
+tiny_sonic/assets/mozi_v2/*.obj -text
+tiny_sonic/assets/mozi_v2/manifest.json -text
+tiny_sonic/assets/mozi_v2/*/*.stl binary

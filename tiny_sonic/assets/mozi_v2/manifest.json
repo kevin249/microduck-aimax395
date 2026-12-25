@@ -1,0 +1,381 @@
+{
+  "density_g_cm3": 1.24,
+  "extra_g": 12.954,
+  "inertia": {
+    "head": {
+      "fullinertia": "1.289186955387e-05 1.460094807187e-05 1.588488056438e-05 3.552463208207e-10 7.870676229544e-07 1.304240049467e-09",
+      "mass": "0.05828046366831",
+      "pos": "0.007756848322795 6.98474429269e-06 0.02185151353466"
+    },
+    "left_hip_yaw": {
+      "fullinertia": "7.190691122596e-06 1.252296387273e-05 1.054837633547e-05 -1.417745219806e-08 5.707785242904e-07 1.200824975727e-08",
+      "mass": "0.06960898833456",
+      "pos": "0.006023975706574 -0.0006390882244573 -0.0221029614237"
+    },
+    "left_knee": {
+      "fullinertia": "8.596610303504e-06 6.173790220535e-06 4.446228729049e-06 1.611130706332e-08 -5.768436084445e-07 1.403381814135e-08",
+      "mass": "0.01586644754713",
+      "pos": "0.002527190326147 -0.01383720997973 -0.02457489252605"
+    },
+    "left_shoulder_roll": {
+      "fullinertia": "5.932179324756e-06 4.63611304479e-06 2.58756159216e-06 4.079325536726e-09 -7.696840635332e-10 9.249022188934e-09",
+      "mass": "0.05232455539874",
+      "pos": "-0.01283090473792 4.670912183906e-05 -0.02600881304186"
+    },
+    "right_hip_yaw": {
+      "fullinertia": "7.190691122596e-06 1.252296387273e-05 1.054837633547e-05 -1.417745219806e-08 5.707785242904e-07 1.200824975727e-08",
+      "mass": "0.06960898833456",
+      "pos": "0.006023975706574 -0.0006390882244573 -0.0221029614237"
+    },
+    "right_knee": {
+      "fullinertia": "8.596851696118e-06 6.173790220535e-06 4.446470121663e-06 -1.572837860354e-08 -5.768436084445e-07 -1.56775900257e-08",
+      "mass": "0.01586644754713",
+      "pos": "0.002527190326147 0.01384878837492 -0.02457489252605"
+    },
+    "right_shoulder_roll": {
+      "fullinertia": "5.932179324813e-06 4.63611304479e-06 2.587561592217e-06 -4.079325540361e-09 -7.696840635332e-10 -2.928069234495e-09",
+      "mass": "0.05232455539874",
+      "pos": "-0.01283090473792 -4.670911007368e-05 -0.02600881304186"
+    },
+    "trunk": {
+      "fullinertia": "0.00039850089226 0.0002872255882328 0.0001631993677351 9.849104315853e-08 -2.934535652398e-06 -9.284551429646e-07",
+      "mass": "0.4602018588854",
+      "pos": "0.02805127009799 9.090056502883e-05 0.009274186766268"
+    }
+  },
+  "paint": [
+    {
+      "body": "foot",
+      "color": "orange",
+      "file": "right_foot_orange.obj",
+      "name": "right_foot_orange",
+      "sha256": "da37df6081fcdc454835ccd821967fbbee2bc30a38fd4fd4b621922477f806de"
+    },
+    {
+      "body": "foot",
+      "color": "black",
+      "file": "right_foot_black.obj",
+      "name": "right_foot_black",
+      "sha256": "625757689154cacf55fa8255fbbf2369386d541c3086da82d9d270682f710c48"
+    },
+    {
+      "body": "foot_2",
+      "color": "orange",
+      "file": "left_foot_orange.obj",
+      "name": "left_foot_orange",
+      "sha256": "6492d039119c6ae56cdf7e9fb946c548419c431c061f324171cd41857fd70b86"
+    },
+    {
+      "body": "foot_2",
+      "color": "black",
+      "file": "left_foot_black.obj",
+      "name": "left_foot_black",
+      "sha256": "40dc8798e0ecb18d9fab0b4e0a2875608f0ce58da52922f3cacada2a7bbd177d"
+    }
+  ],
+  "parts": [
+    {
+      "body": "head",
+      "bounds_mm": [
+        [
+          7.6,
+          -20.5,
+          6.0
+        ],
+        [
+          30.0,
+          20.5,
+          49.5
+        ]
+      ],
+      "color": "orange",
+      "file": "helmet_front.stl",
+      "mass_g": 4.052501,
+      "name": "helmet_front",
+      "sha256": "77e337bd5dc0f63bf73fa82839b4e270abf15b5f3623b95670dc4b20433f186c"
+    },
+    {
+      "body": "head",
+      "bounds_mm": [
+        [
+          -15.0,
+          -20.5,
+          6.0
+        ],
+        [
+          7.4,
+          20.5,
+          49.5
+        ]
+      ],
+      "color": "orange",
+      "file": "helmet_back.stl",
+      "mass_g": 4.052502,
+      "name": "helmet_back",
+      "sha256": "99e10ca972444791414bb50a02b35ac3c2a1d8330ec61cc8cbbf4357acfafab8"
+    },
+    {
+      "body": "head",
+      "bounds_mm": [
+        [
+          30.0,
+          -14.5,
+          12.5
+        ],
+        [
+          30.6,
+          14.5,
+          41.5
+        ]
+      ],
+      "color": "glass",
+      "file": "visor.stl",
+      "mass_g": 0.602173,
+      "name": "visor",
+      "sha256": "5da1923690c5a81a91fa8b8c789f588bb81981fd7bf4771e4e23480bc232a869"
+    },
+    {
+      "body": "trunk",
+      "bounds_mm": [
+        [
+          58.98,
+          -19.0,
+          7.9
+        ],
+        [
+          59.78,
+          19.0,
+          43.9
+        ]
+      ],
+      "color": "orange",
+      "file": "chest.stl",
+      "mass_g": 0.502859,
+      "name": "chest",
+      "sha256": "39ba48865851d02b1185f414b375d4814fd9d3b4b0c84ea6de1a990648992b6a"
+    },
+    {
+      "body": "head",
+      "bounds_mm": [
+        [
+          -3.9,
+          -22.1,
+          22.5
+        ],
+        [
+          7.1,
+          -20.5,
+          33.5
+        ]
+      ],
+      "color": "black",
+      "file": "right_hub.stl",
+      "mass_g": 0.18759,
+      "name": "right_hub",
+      "sha256": "106375c8318d21ebff38e60146b862e46babd695cc769a1a32eeaea34556dafe"
+    },
+    {
+      "body": "head",
+      "bounds_mm": [
+        [
+          -23.0,
+          -23.9,
+          24.5
+        ],
+        [
+          5.0,
+          -22.1,
+          31.5
+        ]
+      ],
+      "color": "orange",
+      "file": "right_ear.stl",
+      "mass_g": 0.414803,
+      "name": "right_ear",
+      "sha256": "d966e5e7464931fa53a64ba914ff2ebf25179b3434ff8c587e689ba14094a30a"
+    },
+    {
+      "body": "right_shoulder_roll",
+      "bounds_mm": [
+        [
+          -24.5,
+          -13.65,
+          -33.5
+        ],
+        [
+          -4.5,
+          -12.85,
+          -23.5
+        ]
+      ],
+      "color": "orange",
+      "file": "right_shoulder_roll_panel.stl",
+      "mass_g": 0.184455,
+      "name": "right_shoulder_roll_panel",
+      "sha256": "fa692bc16683dcd283be6e1db79506f792e83da3f8de99d639b2ab27e7d01930"
+    },
+    {
+      "body": "right_hip_yaw",
+      "bounds_mm": [
+        [
+          27.3,
+          -10.5,
+          -44.0
+        ],
+        [
+          28.1,
+          10.5,
+          -18.0
+        ]
+      ],
+      "color": "orange",
+      "file": "right_hip_yaw_panel.stl",
+      "mass_g": 0.527688,
+      "name": "right_hip_yaw_panel",
+      "sha256": "20256a2529137097e8ffb2dd533b750f02f7175123ef438c810be0f02e03541c"
+    },
+    {
+      "body": "right_knee",
+      "bounds_mm": [
+        [
+          -8.0,
+          -4.6,
+          -42.0
+        ],
+        [
+          10.0,
+          -3.8,
+          -10.0
+        ]
+      ],
+      "color": "orange",
+      "file": "right_knee_panel.stl",
+      "mass_g": 0.557448,
+      "name": "right_knee_panel",
+      "sha256": "f25e396d45309dbad5e9c95ece513eb555261f41cf2cdd2f315cb8b9274956d0"
+    },
+    {
+      "body": "head",
+      "bounds_mm": [
+        [
+          -3.9,
+          20.5,
+          22.5
+        ],
+        [
+          7.1,
+          22.1,
+          33.5
+        ]
+      ],
+      "color": "black",
+      "file": "left_hub.stl",
+      "mass_g": 0.18759,
+      "name": "left_hub",
+      "sha256": "cb8fbbf63d6866c638c91d0a58c63b83a4a60be6594f5b594deac1310e00cefb"
+    },
+    {
+      "body": "head",
+      "bounds_mm": [
+        [
+          -23.0,
+          22.1,
+          24.5
+        ],
+        [
+          5.0,
+          23.9,
+          31.5
+        ]
+      ],
+      "color": "orange",
+      "file": "left_ear.stl",
+      "mass_g": 0.414803,
+      "name": "left_ear",
+      "sha256": "3207341fda6264ca035a09e2a42b7b1f3fd7001b1843c66850ff19eb72fc3954"
+    },
+    {
+      "body": "left_shoulder_roll",
+      "bounds_mm": [
+        [
+          -24.5,
+          12.85,
+          -33.5
+        ],
+        [
+          -4.5,
+          13.65,
+          -23.5
+        ]
+      ],
+      "color": "orange",
+      "file": "left_shoulder_roll_panel.stl",
+      "mass_g": 0.184455,
+      "name": "left_shoulder_roll_panel",
+      "sha256": "0f7dedf8c17fc318c6ffb52dc8d8666ecebd3a8c8a06660820bb5e375f4c2fb5"
+    },
+    {
+      "body": "left_hip_yaw",
+      "bounds_mm": [
+        [
+          27.3,
+          -10.5,
+          -44.0
+        ],
+        [
+          28.1,
+          10.5,
+          -18.0
+        ]
+      ],
+      "color": "orange",
+      "file": "left_hip_yaw_panel.stl",
+      "mass_g": 0.527688,
+      "name": "left_hip_yaw_panel",
+      "sha256": "20256a2529137097e8ffb2dd533b750f02f7175123ef438c810be0f02e03541c"
+    },
+    {
+      "body": "left_knee",
+      "bounds_mm": [
+        [
+          -8.0,
+          3.8,
+          -42.0
+        ],
+        [
+          10.0,
+          4.6,
+          -10.0
+        ]
+      ],
+      "color": "orange",
+      "file": "left_knee_panel.stl",
+      "mass_g": 0.557448,
+      "name": "left_knee_panel",
+      "sha256": "af51375eb4d5b9867eb59f6b1af56dd5c2eeda74a6e98c9f282648ec27389ce2"
+    }
+  ],
+  "robot_sha256": "b15e5348b9bd47dce2de51cfde333394298be09440422c7347686bcd1c284241",
+  "stock": {
+    "base_link.STL": "b1af6206517f14401eb0fb8dc2fc15728473d523850cf60a69dd9228adab0b22",
+    "head.STL": "2d35685a359183655f8230f265f8d3bd8db874909284004ab2a72b1552ee2b36",
+    "left_ankle_pitch.STL": "8b21c77e5e740053ee639c93193e25af1ac1bf085350f52c5f55221eb87e72fe",
+    "left_ankle_roll.STL": "67567d34fa26762129cdee7e2678bcb5b6d0bd846cd4e9e26441f83b0530367b",
+    "left_elbow.STL": "87db80e26a26ff2842daa7af2d2dee28a57ef6d64c5d4b81fa64d9a767b701dc",
+    "left_hip_pitch.STL": "9f3024b776b3d6a978485d1896872f0e1ffc9a84e376043ef7810538de0c0806",
+    "left_hip_roll.STL": "340781e3477e3b82e9452013e785a859881837ec73bdef9258ce9140aca791bf",
+    "left_hip_yaw.STL": "2820cbd332913e18ddcf41ec5b20b9a67a054abc7d0361e29a2b13445a0dd6c9",
+    "left_knee.STL": "90eb86c9c2c96db15fc408c60f6ba6af5a611014d95d2ba1150f334df7983b1f",
+    "left_shoulder_pitch.STL": "016310ed515b94cf322b44ad7b33efe4c97beb50ff2331b723661a1ed1528375",
+    "left_shoulder_roll.STL": "207921dc6c0b35cb3f5862180c7a84b5e87cb1003369f27731a5dcb54133a53f",
+    "right_ankle_pitch.STL": "52b53da0cb3b13dbeb74d6e78308702d1e68f2f216a3341eaa43847e7adc6cde",
+    "right_ankle_roll.STL": "a49b54e4ab99f39b174c6683416df0fdfab3d0cfe3ed967b0e7946d6fac21afe",
+    "right_elbow.STL": "b7658895ca77cff4a704116f33e9859c8a4409526c6d9faa49e8ab660119949c",
+    "right_hip_pitch.STL": "ec402b39b1c64bd66fa88ce9fb7abc33a6612b2b14cf2fb3057144569c78ec38",
+    "right_hip_roll.STL": "b97e6f3490aeaa00e239237830b64c0d43b4485d769a53e3ec5b968f654c6524",
+    "right_hip_yaw.STL": "e6fbcb595193ff3aceedccc015eb5adc901477935318a1b3ec6e24e7ff4a6fcd",
+    "right_knee.STL": "6bc2d36ec8d78ae67afc327c1236623001e8773ec95cd75927ac50e9c13f6a79",
+    "right_shoulder_pitch.STL": "c077e3ebee28d71214fe77e0488542010f235bf88ceb3fd456e2425bfed2a12a",
+    "right_shoulder_roll.STL": "e923c2fa5d024975caaa72ea27d6cf80aea6e8784910326f9371dc680779618a"
+  }
+}

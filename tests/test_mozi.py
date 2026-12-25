@@ -50,7 +50,8 @@ def test_mozi_headless_preview(upstream):
     result = cli("--upstream", upstream, "--steps", 400, cwd=ROOT)
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
-    assert report["robot"] == "moziv1.1-1128"
+    from tiny_sonic.mozi_robot import MODEL_ID
+    assert report["robot"] == MODEL_ID
     assert report["actuators"] == 19
     assert report["steps"] == report["expected_steps"] == 400
     assert report["simulated_s"] == pytest.approx(2.)

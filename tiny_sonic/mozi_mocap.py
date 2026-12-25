@@ -146,6 +146,11 @@ def _retarget(model, loaders, motion, first, stop):
     jac = np.empty((len(segments) * 3, int(limbs.sum())))
     residual = np.empty((len(segments), 3))
     damping = .014 * np.eye(jac.shape[1])
+    # The ankle roll only tilts the foot body (a leaf), so it moves the foot
+    # origin cheaply and the direction-only IK parks it on its bound for the
+    # whole clip.  A rolled foot loses its support patch, so keep it near flat.
+    roll = np.array([model.joint(j).name.endswith("ankle_roll") for j in joint_ids])[limbs]
+    prior = np.where(roll, .35, .004)
     for frame, targets in enumerate(local):
         angles[head] = np.clip(head_angles[frame], lower[head], upper[head])
         for _ in range(7):
@@ -162,7 +167,7 @@ def _retarget(model, loaders, motion, first, stop):
                 mj.mj_jac(model, data, jac_b, None, pb, b)
                 jac[3 * i:3 * (i + 1)] = (jac_b - jac_a)[:, dids[limbs]] / length
             change = np.linalg.solve(jac.T @ jac + damping,
-                                     jac.T @ residual.ravel() - .004 * angles[limbs])
+                                     jac.T @ residual.ravel() - prior * angles[limbs])
             next_angles = np.clip(angles[limbs] + np.clip(change, -.2, .2), lower[limbs], upper[limbs])
             if np.max(np.abs(next_angles - angles[limbs])) < .001:
                 break

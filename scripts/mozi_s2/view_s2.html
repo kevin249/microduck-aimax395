@@ -1,0 +1,74 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MOZI V3-S2 · 十字轴式刚性万向节 + 并联推杆</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f6f3;color:#1a3041;font:16px/1.6 system-ui,"Microsoft Yahei",sans-serif}
+main{max-width:1340px;margin:auto;padding:4vw}header,.row{display:flex;align-items:center;justify-content:space-between}
+header{border-bottom:1px solid #ced6d9;margin-bottom:24px;padding-bottom:16px}strong{color:#c54c15;letter-spacing:2px}h1{font-size:26px;margin:0 0 6px}
+small,p{color:#536775;font-size:14px}section{display:grid;grid-template-columns:1fr 340px;gap:26px}
+article{position:relative;background:#e7ecee;min-width:0;border-radius:15px;overflow:hidden}canvas{width:100%;height:100%;position:absolute;touch-action:none;cursor:grab}
+nav,footer{position:absolute;left:18px;bottom:16px}nav{top:18px;bottom:auto}footer{font-size:13px;color:#415966}aside{padding:20px 0}
+button{border:1px solid #c4d0d5;background:white;color:#233947;padding:7px 11px;font:inherit;font-size:14px;border-radius:8px;cursor:pointer;margin:2px}button:hover{background:#172e3f;color:white}
+input{accent-color:#db6020}input[type=range]{width:100%;margin:10px 0 18px}b,output{font-variant-numeric:tabular-nums}b{color:#06797c}
+hr{border:0;border-top:1px solid #ccd5d8;margin:19px 0}.read{background:white;padding:14px 16px;border-radius:12px;margin:16px 0}.read .row{margin:3px 0}
+@media(max-width:830px){section{display:block}article{height:55vh;min-height:390px}header{margin-bottom:14px}header small{display:none}}
+</style>
+<main><header><strong>MOZI &nbsp;/&nbsp; V3-S2</strong><small>右小腿 · 十字轴式刚性万向节 &nbsp; / &nbsp; 静态几何</small><a href="S2.png">查看整机对照</a></header>
+<section><article><canvas id="cad"></canvas><nav><button data-v="201,13">后侧</button><button data-v="90,0">侧面</button><button data-v="30,15">前侧</button><button id="cover">拆下护罩</button></nav>
+<footer id="hint">拖动旋转  ·  滚轮缩放  ·  青色为摇臂，金色为球头，灰白为十字轴</footer></article>
+<aside><h1>十字轴式刚性万向节</h1><small>膝踝 66 mm（+10%）&nbsp; / &nbsp; 十字轴芯 8³ &nbsp; / &nbsp; 轴承碗 Ø5</small><hr>
+<label class="row" for="pitch">俯仰 · 正值压脚尖 <output id="pval"></output></label>
+<input type="range" id="pitch" min="-50" max="50" value="0">
+<label class="row" for="roll">侧倾 · 正值抬左缘 <output id="rval"></output></label>
+<input type="range" id="roll" min="-30" max="30" value="0">
+<div><button data-a="0,0">回正</button><button data-a="-20,0">抬脚尖</button><button data-a="0,12">侧倾</button><button data-a="-20,12">组合</button></div>
+<div class="read"><div class="row">左摇臂（+Y）<b id="l"></b></div><div class="row">右摇臂（−Y）<b id="r"></b></div><div class="row">下球头所需偏摆 <b id="swing"></b></div><div class="row">踝倾角（十字轴）<b id="tilt"></b></div></div>
+<p>十字轴式刚性万向节：芯块 8×8×8，4×轴颈 Ø3.0（X 端 ±8.5 / Y 端 ±8.7），脚板叉耳 x=±7.6、小腿叉耳 y=±7.6，叉耳孔 Ø5.0 压入法兰轴承碗（Ø5.0×Ø3.05×3.0）。结构简单、传动可靠、效率高，无需防转杆。</p>
+<p id="warning"></p><small>仅展示几何关系。轴承碗为占位件，未计算受力、锁紧件或线束干涉。</small></aside></section></main>
+<script>
+const D=/*DATA*/null,K=D.link,$=id=>document.getElementById(id),cv=$('cad'),gl=cv.getContext('webgl',{antialias:true});
+if(!gl){$('hint').innerText='当前浏览器不支持 WebGL，请查看整机对照或打开 S2-ankle.glb';throw Error('WebGL')}
+const prog=gl.createProgram();
+function shader(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));gl.attachShader(prog,s)}
+shader(gl.VERTEX_SHADER,'attribute vec3 pos,nor;uniform mat3 rot,view;uniform vec3 shift,scale;varying vec3 n;void main(){n=view*rot*nor;gl_Position=vec4((view*(rot*pos+shift-vec3(2.,0.,18.)))*scale,1.);}');
+shader(gl.FRAGMENT_SHADER,'precision mediump float;varying vec3 n;uniform vec3 col;void main(){vec3 N=normalize(n);float d=max(0.,dot(N,vec3(-.45,.76,.46)));float s=pow(max(0.,dot(N,vec3(-.24,.48,.84))),22.);gl_FragColor=vec4(col*(.63+.43*d)+.13*s,1.);}');
+gl.linkProgram(prog);if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(prog));gl.useProgram(prog);
+const loc=k=>gl.getUniformLocation(prog,k),v3=(k,v)=>gl.uniform3fv(loc(k),v),mat=(k,v)=>gl.uniformMatrix3fv(loc(k),false,v),P=gl.getAttribLocation(prog,'pos'),N=gl.getAttribLocation(prog,'nor');
+gl.enableVertexAttribArray(P);gl.enableVertexAttribArray(N);gl.enable(gl.DEPTH_TEST);gl.clearColor(.906,.925,.933,1);
+const models=D.parts.map(([name,g,c,s])=>{let b=gl.createBuffer(),x=Uint8Array.from(atob(s),ch=>ch.charCodeAt(0));gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,x,gl.STATIC_DRAW);return {b,name,g,col:c.slice(1).match(/../g).map(t=>parseInt(t,16)/255),n:x.length/24}});
+const {sin,cos,hypot,atan2,asin,acos,PI}=Math,rad=PI/180,rx=a=>[1,0,0,0,cos(a),sin(a),0,-sin(a),cos(a)],degree=a=>(a/rad).toFixed(1)+'°';
+let az=201,el=13,zoom=1,open=false;
+function draw(){
+const w=cv.clientWidth,h=cv.clientHeight,ds=Math.min(2,devicePixelRatio);if(!w||!h)return;
+if(cv.width!==Math.round(w*ds)||cv.height!==Math.round(h*ds)){cv.width=Math.round(w*ds);cv.height=Math.round(h*ds)}
+gl.viewport(0,0,cv.width,cv.height);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+const a=az*rad,e=el*rad,z=Math.min(w,h)*zoom/79;
+mat('view',[-sin(a),-cos(a)*sin(e),cos(a)*cos(e),cos(a),-sin(a)*sin(e),sin(a)*cos(e),0,cos(e),sin(e)]);v3('scale',[z/w,z/h,-.008]);
+const p=+$('pitch').value*rad,r=+$('roll').value*rad,C=cos(p),S=sin(p),c=cos(r),s=sin(r),O=[0,0,0],F=[C,0,-S,S*s,c,C*s,S*c,-s,C*c];
+$('pval').value=degree(p);$('rval').value=degree(r);
+let T={calf:[rx(0),O],cross:[[C,0,-S,0,1,0,S,0,C],O],foot:[F,O]},swing=0;
+for(let side of [1,-1]){
+ let key=side>0?'plus':'minus',f=side*K.span*s+K.height*c,X=-K.rear*C+S*f,Y=side*K.span*c-K.height*s,Z=K.rear*S+C*f,dx=X-K.x,dy=Y-side*K.y,dz=Z-K.z;
+ let t=atan2(side*dy,-dz)-asin((dx*dx+dy*dy+dz*dz+K.radius*K.radius-D.length*D.length)/(2*K.radius*hypot(dy,dz)));
+ T['arm_'+key]=[rx(side>0?t:PI-t),[-12,side*K.y,K.z]];
+ let i=-dx/D.length,j=(side*K.radius*cos(t)-dy)/D.length,k=(K.radius*sin(t)-dz)/D.length,m=hypot(i,k);
+ T['rod_'+key]=[[k/m,0,-i/m,-i*j/m,m,-j*k/m,i,j,k],[X,Y,Z]];
+ let q=K.pin_deg*rad,u=side*cos(q),v=-sin(q);
+ swing=Math.max(swing,asin(Math.abs(i*(F[3]*u+F[6]*v)+j*(F[4]*u+F[7]*v)+k*(F[5]*u+F[8]*v))));
+ $(side>0?'l':'r').innerText=degree(t-K.zero_deg*rad);
+}
+$('swing').innerText=degree(swing);
+$('tilt').innerText=degree(acos(Math.min(1,Math.max(-1,C*c))));
+$('warning').innerText=swing>24*rad?'这一姿态要求的下球头摆角超过了历史样本的最大值。':'七段存档中，下球头最大偏摆约 23.42°。';
+for(const o of models){if(open&&o.name==='cowl')continue;gl.bindBuffer(gl.ARRAY_BUFFER,o.b);gl.vertexAttribPointer(P,3,gl.FLOAT,false,24,0);gl.vertexAttribPointer(N,3,gl.FLOAT,false,24,12);mat('rot',T[o.g][0]);v3('shift',T[o.g][1]);v3('col',o.col);gl.drawArrays(gl.TRIANGLES,0,o.n)}
+}
+let drag=null;
+cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,az,el]};
+cv.onpointermove=e=>{if(!drag)return;az=drag[2]-(e.clientX-drag[0])*.45;el=Math.min(89,Math.max(-89,drag[3]+(e.clientY-drag[1])*.45));draw()};
+cv.onlostpointercapture=()=>drag=null;
+cv.onwheel=e=>{e.preventDefault();zoom=Math.min(3,Math.max(.5,zoom*Math.exp(-e.deltaY/900)));draw()};
+$('pitch').oninput=$('roll').oninput=draw;
+$('cover').onclick=()=>{open=!open;$('cover').innerText=open?'装上护罩':'拆下护罩';draw()};
+document.querySelectorAll('[data-v]').forEach(b=>b.onclick=()=>{[az,el]=b.dataset.v.split(',').map(Number);zoom=1;draw()});
+document.querySelectorAll('[data-a]').forEach(b=>b.onclick=()=>{[$('pitch').value,$('roll').value]=b.dataset.a.split(',');draw()});
+new ResizeObserver(draw).observe(cv);draw();
+</script></html>

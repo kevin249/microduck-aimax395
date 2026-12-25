@@ -21,12 +21,14 @@ def mlp(*widths):
 class DualEncoder(nn.Module):
     """Tiny SONIC 的本体和参考动作双编码器，共享解码器输出关节残差。"""
 
-    def __init__(self, prop_dim, motion_dim, action_dim):
+    def __init__(self, prop_dim, motion_dim, action_dim, *, wider=False):
         super().__init__()
         self.prop_dim = prop_dim
-        self.prop = mlp(prop_dim, 128, 64, 32)
-        self.motion = mlp(motion_dim, 128, 64, 32)
-        self.decoder = mlp(64, 256, 256, 128, action_dim)
+        encoder = (192, 96, 64) if wider else (128, 64, 32)
+        decoder = (384, 384, 192) if wider else (256, 256, 128)
+        self.prop = mlp(prop_dim, *encoder)
+        self.motion = mlp(motion_dim, *encoder)
+        self.decoder = mlp(2 * encoder[-1], *decoder, action_dim)
         nn.init.uniform_(self.decoder[-1].weight, -0.002, 0.002)
         nn.init.zeros_(self.decoder[-1].bias)
 

@@ -9,13 +9,12 @@ import mujoco as mj
 import numpy as np
 
 
-MODEL_ID = "moziv1.1-1128"
-SCENE = "model/mjcf/scene_moziv1.1.xml"
+from .mozi_robot import MODEL_ID, SCENE, xml_path
 JOINT_COUNT = 19
 
 
 def position_scene(upstream, *, kp=32., torque_limit=2., support_platform=None, terrain_steps=()):
-    spec = mj.MjSpec.from_file(str(upstream / SCENE))
+    spec = mj.MjSpec.from_file(str(xml_path(upstream, scene=True)))
     spec.option.integrator = mj.mjtIntegrator.mjINT_IMPLICITFAST
     if support_platform is not None and terrain_steps:
         raise ValueError("choose an isolated platform or ground-relative terrain steps")
@@ -118,7 +117,8 @@ def preview(upstream, *, steps, viewer=False):
 
 def replay_policy(upstream, policy, steps, viewer):
     """Use the pinned MOZI runner's validation and BAM, separate from tracking-v1."""
-    command = [sys.executable, str(upstream / "tools/sim2sim.py"), "--policy", str(policy)]
+    command = [sys.executable, str(upstream / "tools/sim2sim.py"), "--policy", str(policy),
+               "--xml", str(xml_path(upstream).resolve())]
     if not viewer:
         command.append("--headless")
     if steps is not None:

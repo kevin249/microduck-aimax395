@@ -8,18 +8,20 @@ from time import perf_counter_ns
 
 import numpy as np
 
+from .mozi_robot import MODEL_ID, VARIANT
+
 DT = .004
 SUBSTEPS = 5
 HZ = 50
 JOINTS = tuple(f"{side}_{joint}" for side in ("right", "left")
                for joint in ("hip_pitch", "knee", "ankle_pitch", "shoulder_pitch"))
 SHAPE = (1, SUBSTEPS, len(JOINTS))
-METADATA = dict(layout="mozi-gap-v1", robot="moziv1.1-1128", joints=",".join(JOINTS),
+METADATA = dict(layout="mozi-gap-v1", robot="moziv1.1-1128" if VARIANT=="v2-visual" else MODEL_ID, joints=",".join(JOINTS),
                 control_hz=str(HZ), substep_ms="4", substeps=str(SUBSTEPS),
                 output_units="absolute_radians", source="scripted_position_trajectory")
 
 # Offline-tuned targets for hip pitch, knee, ankle pitch and shoulder pitch, mirrored by name.
-KEYFRAMES = (
+ORIGINAL_KEYFRAMES = (
     (.180000, (0., 0., 0., 0.)),
     (.530000, (-.414710, .465359, -.576621, .212431)),   # crouch and lean
     (.568582, (-.095734, -.040064, .676201, .353465)),  # push off
@@ -27,6 +29,15 @@ KEYFRAMES = (
     (.668584, (-.495282, .381108, -.538179, -.272778)), # reach for the landing
     (.828584, (-.050000, .100000, -.113726, 0.)),      # settle and hold
 )
+
+# V2 仅调整位置伺服演示。保持与验证时相同的计算顺序，避免提前舍入。
+V2_KEYFRAMES = (
+    ORIGINAL_KEYFRAMES[0],
+    (.530000, (-.414710, .465359 + .010, -.576621, .212431)),
+    *ORIGINAL_KEYFRAMES[2:5],
+    (.828584 + .040, (-.050000, .100000, -.113726 + .080, 0.)),
+)
+KEYFRAMES = ORIGINAL_KEYFRAMES if VARIANT in ("v1","v2-visual") else V2_KEYFRAMES
 
 
 def targets(sim_time):

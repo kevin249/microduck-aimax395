@@ -12,6 +12,7 @@ import mujoco as mj
 import numpy as np
 
 from .upstream import PINS, pinned
+from .mozi_robot import metadata, xml_path
 
 
 ACTUATORS = ("position", "bam-no-delay", "bam", "bam-random")
@@ -35,7 +36,7 @@ def calibration(upstream):
     if (params["model"], params["actuator"], sim["DT"], sim["DECIMATION"]) != (
             "m6", "hd1910M", assets.DT, assets.DECIMATION):
         raise ValueError("MOZI BAM 模型或控制周期不匹配")
-    return SimpleNamespace(cfg=cfg, sim=sim, names=assets.TREE_JOINTS, xml=assets.XML,
+    return SimpleNamespace(cfg=cfg, sim=sim, names=assets.TREE_JOINTS, xml=xml_path(root),
                            gains=package.kp_fw_per_tree_joint(), params=params,
                            digest=sha256(raw).hexdigest())
 
@@ -44,12 +45,12 @@ def describe_actuator(upstream, mode, seed):
     if mode not in ACTUATORS:
         raise ValueError(mode)
     if mode == "position":
-        return dict(mode=mode)
+        return dict(mode=mode, **metadata())
     c = calibration(upstream)
     return dict(mode=mode, seed=seed, upstream_revision=PINS["mozi_rl"][1],
                 calibration_sha256=c.digest, model="hd1910M/m6", dt=c.sim["DT"],
                 kp_fw=dict(zip(c.names, c.gains, strict=True)),
-                training_config=c.cfg.to_dict())
+                training_config=c.cfg.to_dict(), **metadata())
 
 
 def bam_model(profile):

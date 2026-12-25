@@ -21,8 +21,13 @@ from torch.distributions import Normal
 from .mozi_contact_reset import align_start
 from .mozi import JOINT_COUNT, position_scene
 from .mozi_bam import ACTUATORS, BamDrive, bam_model, calibration, describe_actuator
+from .mozi_robot import check_resume, VARIANT
 from .mozi_flex import LEG_JOINTS, MODES, LegFlex, case_seed, describe_flex
 from .mozi_mocap_reference import CONTROL_HZ
+from .mozi_gravity import DynamicGravity, checkpoint_load_model, configured, dynamic_gain, prepare_gravity, settings
+from .mozi_virtual_contact import LoadModel
+from .mozi_virtual_contact import (CONTACT_MODES, ContactModel, ContactObserver, check_contact_model,
+                                   checkpoint_contact_mode)
 from .train import DualEncoder, mlp, train
 from .upstream import pinned
 
@@ -31,13 +36,20 @@ LAYOUT = "mozi-lafan1-residual-v1"
 STANCE_LAYOUT = "mozi-lafan1-stance-v2"
 LOCAL_LAYOUT = "mozi-lafan1-local-v1"
 TINY_SONIC_LAYOUT = "mozi-tiny-sonic-local-v1"
+FOOT_ERROR_LAYOUT = "mozi-tiny-sonic-local-foot-error-v1"
+ROUTE_ERROR_LAYOUT = "mozi-tiny-sonic-local-route-error-v1"
+WIDE_ROUTE_ERROR_LAYOUT = "mozi-tiny-sonic-local-route-error-wide-v1"
+ROUTE_ERROR_LAYOUTS = (ROUTE_ERROR_LAYOUT, WIDE_ROUTE_ERROR_LAYOUT)
 OBS = 19 + JOINT_COUNT * 5
 CONTACT_OBS = 4
 HISTORY_OFFSETS = (8, 5, 3, 1, 0)
 REFERENCE_OFFSETS = (0, 1, 4, 8, 12)
 LOCAL_FRAME = 11 + 3 * JOINT_COUNT
 LOCAL_GOAL = 15 + JOINT_COUNT
-LOCAL_OBS = LOCAL_FRAME * len(HISTORY_OFFSETS) + LOCAL_GOAL * len(REFERENCE_OFFSETS)
+LOCAL_PROPRIO = LOCAL_FRAME * len(HISTORY_OFFSETS)
+LOCAL_OBS = LOCAL_PROPRIO + LOCAL_GOAL * len(REFERENCE_OFFSETS)
+FOOT_ERROR_DIM = 6
+ROUTE_ERROR_DIM = 4
 LIMIT = .65
 MAX_MEAN_ROOT_M = .12
 MAX_RMS_JOINT_RAD = .35
@@ -70,6 +82,11 @@ class Clip:
     reward_pose: np.ndarray | None = None
     swing_roll: np.ndarray | None = None
     phase_offsets: np.ndarray | None = None
+    gravity_offset: np.ndarray | None = None
+    residual_scale: float = 1.
+    load_model: LoadModel | None = None
+    dynamic_gain: float = 1.
+    step_turn: object | None = None
 
     def progress_target(self, tick):
         return (self.qpos if self.reward_pose is None else self.reward_pose)[tick]
@@ -164,6 +181,22 @@ def _planar_velocity(frame, velocity):
     return np.array([heading @ velocity[:2], -heading[1] * velocity[0] + heading[0] * velocity[1]])
 
 
+def _route_observation(frame, position, reference):
+    """将同拍路线误差转为机身前向、侧向和连续的航向误差。"""
+    w, x, y, z = reference[3:7]
+    target_yaw = np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    heading_error = target_yaw - np.arctan2(frame[1, 0], frame[0, 0])
+    translation = _planar_velocity(frame, reference[:2] - position[:2]) / .30
+    return np.r_[translation, np.sin(heading_error), np.cos(heading_error)]
+
+
+def _route_recovery_reward(error):
+    """惩罚同拍累计路线与航向偏差，限制大偏差时的惩罚幅度。"""
+    distance = min(float(np.linalg.norm(error[:2])), 2.)
+    angle = abs(np.arctan2(error[2], error[3])) / np.pi
+    return -.50 * distance - .40 * angle
+
+
 def _feet_local(scene, data, frame):
     return ((data.site_xpos[scene.sites] - data.qpos[:3]) @ frame).ravel()
 
@@ -200,6 +233,29 @@ def planned_ground_mask(scene, clip):
 
 class Episode:
     local = False
+    route_recovery_reward = False
+
+    @property
+    def command_phase(self):
+        return self.tick
+
+    @property
+    def next_command_phase(self):
+        return self.command_phase + 1
+
+    def control_pose_at(self, phase):
+        plan = getattr(self.clip, "step_turn", None)
+        if plan is not None:
+            if phase == self.tick+1 and self.turn_gate.last == self.tick and self.turn_gate.factor < 1.:
+                j = int(np.argmax(plan.swing[phase]))
+                ids = self.scene.qids[self.scene.leg_actuators.reshape(2, 6)[j]]
+                pose = plan.pose[phase].copy()
+                prev = plan.pose[self.turn_gate.start, ids]
+                pose[ids] = prev + self.turn_gate.factor*(pose[ids]-prev)
+                return pose
+            return plan.pose[phase]
+        poses = self.clip.qpos if self.clip.control_pose is None else self.clip.control_pose
+        return poses[phase]
 
     def __init__(self, scene, rate_tracking_reward=False, *, plastic_flex="rigid", flex_seed=42):
         if scene.profile is not None:
@@ -220,9 +276,19 @@ class Episode:
     def reset(self, clip, start, rng=None):
         scene, data = self.scene, self.data
         self.clip = clip
+        self.dynamic_gravity = None
+        if getattr(clip, "load_model", None) is not None:
+            if self.drive is None or clip.residual_scale != 1. or clip.gravity_offset is not None:
+                raise ValueError("动态补偿需要 BAM 和完整残差，不能重复叠加静态补偿")
+            self.dynamic_gravity = DynamicGravity(scene, self.drive.controller, clip.load_model, LIMIT, clip.dynamic_gain)
         if self.flex is not None:
             self.flex.reset()
         self.tick = start
+        if getattr(clip, "step_turn", None) is not None:
+            from .mozi_step_turn import TransferGate
+            if self.dynamic_gravity is None or scene.leg_actuators is None:
+                raise ValueError("分步转身要求虚拟载荷和腿关节限速")
+            self.turn_gate = TransferGate()
         self.previous = np.zeros(JOINT_COUNT)
         self.contact_streak = self.drift_streak = 0
         mj.mj_resetData(scene.model, data)
@@ -297,11 +363,20 @@ class Episode:
 
     def step(self, action, assistance=0., training=False):
         scene, data, clip = self.scene, self.data, self.clip
+        phase = self.next_command_phase
+        if getattr(clip, "step_turn", None) is not None:
+            loads = self.dynamic_gravity.observer.predict(self)
+            self.turn_gate.update(self.tick, clip.step_turn.swing[phase], loads)
+        control = self.control_pose_at(phase)
+        base = control[scene.qids]
+        if self.dynamic_gravity is not None:
+            base = base + self.dynamic_gravity.step(self, control)
+        elif getattr(clip, "gravity_offset", None) is not None:
+            base = base + clip.gravity_offset[phase]
         self.tick += 1
         t = self.tick
         pose, velocity = clip.qpos[t], clip.qvel[t]
-        control = pose if clip.control_pose is None else clip.control_pose[t]
-        target = np.clip(control[scene.qids] + action, scene.lower, scene.upper)
+        target = np.clip(base + action, scene.lower, scene.upper)
         legs = scene.leg_actuators
         if legs is not None:
             previous = self.target[legs]
@@ -311,7 +386,7 @@ class Episode:
             self.command_speed_peak = max(self.command_speed_peak, float(np.abs(limited - previous).max() * CONTROL_HZ))
             target[legs] = limited
             action = action.copy()
-            action[legs] = limited - control[scene.qids[legs]]
+            action[legs] = limited - base[legs]
         self.target = target
         if self.drive is None:
             data.ctrl[:] = self.target
@@ -356,15 +431,20 @@ class Episode:
                 # Preserve pressure near the acceptance thresholds where
                 # the existing exponential reward changes only slightly.
                 reward -= .45 * min(xy_error / .12, 2.5) + .16 * min(yaw_error / .65, 2.5)
+            if training and self.route_recovery_reward:
+                frame = data.xmat[scene.trunk].reshape(3, 3)
+                reward += _route_recovery_reward(_route_observation(frame, data.qpos, pose))
         else:
             reward = (.25 + .75 * np.exp(-5 * joint_sq) + .95 * np.exp(-28 * root_dist**2)
                       + .65 * np.exp(-2.5 * tilt) + .30 * np.exp(-3 * speed))
         reward -= .12 * (down and not ambiguous) + .06 * smooth + .035 * np.mean((action / LIMIT) ** 2)
         if clip.stance is not None:
-            support = clip.stance[t]
+            plan = getattr(clip, "step_turn", None)
+            stance = plan.stance if training and plan is not None else clip.stance
+            support = stance[t]
             position = data.site_xpos[scene.sites, :2]
             stance_slip = CONTROL_HZ * np.linalg.norm(position - self.previous_feet, axis=1)
-            steady_support = support & clip.stance[t - 1]
+            steady_support = support & stance[t - 1]
             confidence = steady_support & self.feet_on_floor
             reward += (.18 * np.mean(self.feet_on_floor == support)
                        - .22 * np.mean(steady_support & ~self.feet_on_floor)
@@ -376,6 +456,8 @@ class Episode:
     def local_errors(self, *, training=False):
         scene, data = self.scene, self.data
         target = self.clip.local_command[self.tick]
+        if training and getattr(self.clip, "step_turn", None) is not None and self.clip.step_turn.active[self.tick]:
+            target = self.clip.step_turn.command[self.tick]
         frame = data.xmat[scene.trunk].reshape(3, 3)
         speed = target[JOINT_COUNT:JOINT_COUNT + 2]
         if training and self.clip.reward_pose is not None:
@@ -388,31 +470,40 @@ class Episode:
 
 class LocalEpisode(Episode):
     local = True
+    observe_foot_error = False
+    observe_route_error = False
+    contact_observation = "truth"
+    contact_model = None
+    clock_holding = False
 
     def step(self, action, assistance=0., training=False):
+        phase, next_phase = self.command_phase, self.next_command_phase
+        scale = getattr(self.clip, "residual_scale", 1.)
+        if scale != 1.:
+            action = action * scale
         schedule = getattr(self.clip, "stance_control", None)
         if schedule is not None:
             from .mozi_stance_control import apply_stance_control
             braking = getattr(self.clip, "braking_weight", None)
             if self.phase_lead is not None:
                 action = self.phase_lead.step(
-                    action, schedule[0], self.clip.phase_offsets[self.tick + 1],
+                    action, schedule[0], self.clip.phase_offsets[next_phase],
                     self.data.xmat[self.scene.trunk].reshape(3, 3), self.data.qvel[3:6], LIMIT)
             if self.speed_recovery is not None:
                 action = self.speed_recovery.step(
                     action, schedule[0], self.data.xmat[self.scene.trunk].reshape(3, 3),
-                    self.data.qvel, self.clip.stance[self.tick], schedule[1][self.tick + 1],
-                    braking[self.tick + 1], LIMIT)
+                    self.data.qvel, self.clip.stance[phase], schedule[1][next_phase],
+                    braking[next_phase], LIMIT)
             if self.stride_feedback is not None:
                 action = self.stride_feedback.step(
-                    action, schedule[0], self.clip.stride_profile, self.tick,
+                    action, schedule[0], self.clip.stride_profile, phase,
                     self.data.xmat[self.scene.trunk].reshape(3, 3), self.data.qvel,
-                    schedule[1][self.tick + 1], braking[self.tick + 1], LIMIT)
+                    schedule[1][next_phase], braking[next_phase], LIMIT)
             if getattr(self.clip, "tilt_recovery", False):
                 from .mozi_stance_control import pitch_recovery, step_recovery, tilt_recovery
                 recover = {"step": step_recovery, "pitch": pitch_recovery}.get(
                     self.clip.tilt_recovery, tilt_recovery)
-                t = self.tick + 1
+                t = next_phase
                 action, self.tilt_risk = recover(
                     action, schedule[0], self.clip.control_command[t, schedule[0]],
                     self.data.xmat[self.scene.trunk, 6:8], self.data.qvel[3:5], self.tilt_risk,
@@ -420,12 +511,12 @@ class LocalEpisode(Episode):
             profile = getattr(self.clip, "swing_roll", None)
             if profile is not None:
                 from .mozi_stance_control import swing_roll_feedback
-                t = self.tick
+                t = phase
                 error = (self.data.xmat[self.scene.trunk, 7] - self.clip.up[t, 1]
                          + .06 * (self.data.qvel[3] - self.clip.qvel[t, 3]))
                 action = swing_roll_feedback(action, schedule[0], profile[min(t + 3, len(profile) - 1)],
                                              error, braking[t + 1], LIMIT)
-            if braking is not None and braking[self.tick + 1] <= 0.:
+            if braking is not None and braking[next_phase] <= 0.:
                 self.braking_error = 0.
             elif braking is not None:
                 from .mozi_stance_control import braking_feedback
@@ -434,34 +525,34 @@ class LocalEpisode(Episode):
                     frame = self.data.xmat[self.scene.trunk].reshape(3, 3)
                     measured = _planar_velocity(frame, self.data.qvel[:3])[0]
                     action, self.braking_error = braking_speed(
-                        action, schedule[0], self.braking_error, self.clip.control_command[self.tick, 19],
-                        measured, braking[self.tick + 1], LIMIT)
+                        action, schedule[0], self.braking_error, self.clip.control_command[phase, 19],
+                        measured, braking[next_phase], LIMIT)
                 action = braking_feedback(
                     action, schedule[0], self.data.xmat[self.scene.trunk, 6:8],
-                    self.clip.up[self.tick, :2], self.data.qvel[3:5],
-                    self.clip.qvel[self.tick, 3:5], braking[self.tick + 1], LIMIT)
+                    self.clip.up[phase, :2], self.data.qvel[3:5],
+                    self.clip.qvel[phase, 3:5], braking[next_phase], LIMIT)
             weights = getattr(self.clip, "ankle_roll_weight", None)
             if weights is not None:
                 from .mozi_stance_control import reduce_ankle_roll
-                action = reduce_ankle_roll(action, schedule[0][:, 5], weights[self.tick + 1], LIMIT)
+                action = reduce_ankle_roll(action, schedule[0][:, 5], weights[next_phase], LIMIT)
             ankle = getattr(self.clip, "ankle_command", None)
             if ankle is not None:
                 from .mozi_stance_control import ankle_feedback
                 forward = self.data.xmat[self.scene.trunk, [0, 3]]
                 speed = self.data.qvel[:2] @ forward / max(np.linalg.norm(forward), 1.e-8)
-                self.ankle_error, delta = ankle_feedback(self.ankle_error, ankle[self.tick + 1], speed)
+                self.ankle_error, delta = ankle_feedback(self.ankle_error, ankle[next_phase], speed)
                 if delta:
                     idx = schedule[0][:, 4]
                     action = action.copy()
                     action[idx] = np.clip(action[idx] + delta, -LIMIT, LIMIT)
             offsets = getattr(self.clip, "yaw_offset", None)
-            if offsets is not None and offsets[self.tick + 1]:
+            if offsets is not None and offsets[next_phase]:
                 yaw = schedule[0][:, 2]
                 action = action.copy()
-                action[yaw] = np.clip(action[yaw] + offsets[self.tick + 1], -LIMIT, LIMIT)
-            action = apply_stance_control(action, schedule, self.tick + 1, LIMIT)
+                action[yaw] = np.clip(action[yaw] + offsets[next_phase], -LIMIT, LIMIT)
+            action = apply_stance_control(action, schedule, next_phase, LIMIT)
             mask = getattr(self.clip, "heading_mask", None)
-            if mask is not None and mask[self.tick + 1]:
+            if mask is not None and mask[next_phase]:
                 from .mozi_stance_control import still_heading_feedback
                 forward = self.data.xmat[self.scene.trunk, [0, 3]]
                 feet = self.data.site_xmat[self.scene.sites][:, [0, 3]]
@@ -473,6 +564,10 @@ class LocalEpisode(Episode):
 
     def reset(self, clip, start, rng=None):
         self.history = deque(maxlen=max(HISTORY_OFFSETS) + 1)
+        if self.contact_observation == "virtual":
+            if not hasattr(self, "contact_observer"):
+                self.contact_observer = ContactObserver(self.scene, self.contact_model)
+            self.contact_observer.reset()
         self.tilt_risk = 0.
         self.phase_lead = None
         if getattr(clip, "phase_offsets", None) is not None:
@@ -494,29 +589,51 @@ class LocalEpisode(Episode):
     def observation(self):
         scene, data = self.scene, self.data
         frame = data.xmat[scene.trunk].reshape(3, 3)
+        contacts = self.feet_on_floor
+        if self.contact_observation == "masked":
+            contacts = (.5, .5)
+        elif self.contact_observation == "virtual":
+            contacts = self.contact_observer.predict(self)
         current = np.r_[frame[2], _planar_velocity(frame, data.qvel[:3]) / .5,
                         data.qvel[3:6] / 5, data.qpos[scene.qids], data.qvel[scene.dids] / 10,
-                        self.previous / LIMIT, self.feet_on_floor, data.qpos[2] / .2]
+                        self.previous / LIMIT, contacts, data.qpos[2] / .2]
         if not self.history:
             self.history.extend([current] * self.history.maxlen)
         else:
             self.history.append(current)
         command = self.clip.control_command
+        if getattr(self.clip, "step_turn", None) is not None:
+            command = self.clip.step_turn.command
         if command is None:
             command = self.clip.local_command
-        indices = np.minimum(self.tick + np.array(REFERENCE_OFFSETS), len(command) - 1)
+        phase = self.command_phase
+        offsets = np.zeros(len(REFERENCE_OFFSETS), dtype=int) if self.clock_holding else np.array(REFERENCE_OFFSETS)
+        indices = np.minimum(phase + offsets, len(command) - 1)
         targets = command[indices].copy()
+        if self.clock_holding:
+            targets[:, :JOINT_COUNT] = self.control_pose_at(phase)[scene.qids]
+            targets[:, JOINT_COUNT:JOINT_COUNT + 3] = 0.
         targets[:, JOINT_COUNT:JOINT_COUNT + 3] /= [.5, .5, 2.]
         targets[:, JOINT_COUNT + 6:JOINT_COUNT + 12] /= .2
         targets[:, -1] = (targets[:, -1] - data.qpos[2]) / .1
-        return np.clip(np.r_[np.concatenate([self.history[-1 - offset] for offset in HISTORY_OFFSETS]),
-                             targets.ravel()], -8., 8.).astype(np.float32)
+        history = np.concatenate([self.history[-1 - offset] for offset in HISTORY_OFFSETS])
+        if self.observe_foot_error:
+            desired_feet = command[phase, JOINT_COUNT + 6:JOINT_COUNT + 12]
+            error = (desired_feet - _feet_local(scene, data, frame)) / .05
+            history = np.concatenate((history, error))
+        if self.observe_route_error:
+            error = _route_observation(frame, data.qpos, self.clip.qpos[phase])
+            history = np.concatenate((history, error))
+        return np.clip(np.concatenate((history, targets.ravel())), -8., 8.).astype(np.float32)
 
 
 def _worker(conn, upstream, clips, count, seed, episode_ticks, local, rate_tracking_reward=False,
             adaptive_reference_sampling=False, plastic_flex="rigid", flex_seed=42, actuator="position", contact_reset=False,
             leg_command_speed=None, support_reward=False, transfer_reward=False, swing_reward="off",
-            progress_reward=False, turning_reward=False, switch_start_ratio=0., switch_speed_ticks=0):
+            progress_reward=False, turning_reward=False, switch_start_ratio=0., switch_speed_ticks=0,
+            observation_layout=None, contact_observation="truth", contact_model=None,
+            route_recovery_reward=False, tracking_loss_sampling=False, foot_loading_reward="off",
+            tracking_loss_bank=None):
     difficulty = []
     visits = []
     restarted_from_difficulty = 0
@@ -524,6 +641,7 @@ def _worker(conn, upstream, clips, count, seed, episode_ticks, local, rate_track
     collected = 0
     speed_stats = []
     restarts = 0
+    loss_sampler = foot_reward = None
     try:
         rng = np.random.default_rng(seed)
         scene = Scene(upstream, actuator=actuator, contact_reset=contact_reset,
@@ -535,13 +653,13 @@ def _worker(conn, upstream, clips, count, seed, episode_ticks, local, rate_track
         if transfer_reward:
             from .mozi_transfer_reward import TransferEpisode, load_targets
             for clip in clips:
-                clip.transfer_targets = load_targets(clip.stance)
+                clip.transfer_targets = load_targets(clip.step_turn.stance if clip.step_turn else clip.stance)
             episode_class = TransferEpisode
             if swing_reward != "off":
                 from .mozi_swing_reward import SwingEpisode, swing_weights, prepare_posture
                 posture = swing_reward if swing_reward in ("height", "support") else None
                 for clip in clips:
-                    clip.swing_weights = swing_weights(clip.stance)
+                    clip.swing_weights = swing_weights(clip.step_turn.stance if clip.step_turn else clip.stance)
                     if posture:
                         prepare_posture(clip)
                 if swing_reward == "plant":
@@ -554,6 +672,12 @@ def _worker(conn, upstream, clips, count, seed, episode_ticks, local, rate_track
                     episode_class = partial(SwingEpisode, stride=swing_reward == "stride", posture=posture)
         bodies = [episode_class(scene, rate_tracking_reward=rate_tracking_reward, plastic_flex=plastic_flex,
                                 flex_seed=np.random.SeedSequence([flex_seed, seed, i])) for i in range(count)]
+        for body in bodies:
+            body.observe_foot_error = observation_layout == FOOT_ERROR_LAYOUT
+            body.observe_route_error = observation_layout in ROUTE_ERROR_LAYOUTS
+            body.contact_observation = contact_observation
+            body.contact_model = contact_model
+            body.route_recovery_reward = route_recovery_reward
         limits = np.zeros(count, dtype=int)
         if progress_reward or turning_reward:
             from .mozi_progress_reward import ProgressReward, TurningReward
@@ -562,8 +686,16 @@ def _worker(conn, upstream, clips, count, seed, episode_ticks, local, rate_track
         if adaptive_reference_sampling:
             difficulty = [np.zeros((len(clip.qpos) + CONTROL_HZ - 1) // CONTROL_HZ) for clip in clips]
             visits = [np.zeros_like(buckets, dtype=int) for buckets in difficulty]
-            using_clip = np.zeros(count, dtype=int)
             initial_frame = np.zeros(count, dtype=int)
+        if adaptive_reference_sampling or tracking_loss_sampling:
+            using_clip = np.zeros(count, dtype=int)
+        if tracking_loss_sampling:
+            from .mozi_failure_sampling import TrackingLossSampler
+            loss_sampler = TrackingLossSampler(clips, count, tracking_loss_bank)
+        if foot_loading_reward != "off":
+            from .mozi_foot_loading import LOAD_TICKS, FootLoadingReward
+            foot_reward = FootLoadingReward(scene, clips, foot_loading_reward)
+            loading_streak = np.zeros((count, 2), dtype=int)
         if switch_start_ratio:
             from .mozi_switch_sampling import switch_frames, switch_start
             candidates = [switch_frames(c.stance, c.local_command, c.control_command, episode_ticks)
@@ -618,10 +750,16 @@ def _worker(conn, upstream, clips, count, seed, episode_ticks, local, rate_track
                     start = int(np.clip(bucket * CONTROL_HZ - rng.integers(12, 25),
                                         0, max(0, len(clip.qpos) - 45)))
                     restarted_from_difficulty += 1
+            if loss_sampler is not None:
+                start = loss_sampler.start(i, clip_id, start, rng)
+            if adaptive_reference_sampling or loss_sampler is not None:
+                using_clip[i] = clip_id
             if adaptive_reference_sampling:
-                using_clip[i], initial_frame[i] = clip_id, start
+                initial_frame[i] = start
             limits[i] = min(len(clip.qpos) - 1, start + episode_ticks)
             initial = bodies[i].reset(clip, start, rng)
+            if foot_reward is not None:
+                loading_streak[i] = LOAD_TICKS * bodies[i].feet_on_floor
             if progress_reward or turning_reward:
                 progress[i].reset(bodies[i].data.qpos, clip.progress_target(start))
             return initial
@@ -633,6 +771,10 @@ def _worker(conn, upstream, clips, count, seed, episode_ticks, local, rate_track
             obs, rewards, dones = [], [], []
             for i, body in enumerate(bodies):
                 reward, failure, stats = body.step(actions[i], assistance, training=True)
+                if loss_sampler is not None and assistance == 0. and failure is None:
+                    loss_sampler.observe(i, using_clip[i], body.tick, body.drift_streak)
+                if foot_reward is not None and failure is None and stats is not None:
+                    reward += foot_reward.step(body, loading_streak[i])
                 if (progress_reward or turning_reward) and not failure and stats is not None:
                     reward += progress[i].step(body.data.qpos, body.clip.progress_target(body.tick))
                 if (adaptive_reference_sampling and assistance == 0.
@@ -657,13 +799,17 @@ def _worker(conn, upstream, clips, count, seed, episode_ticks, local, rate_track
     except Exception:
         conn.send(traceback.format_exc())
     finally:
-        if adaptive_reference_sampling or switch_start_ratio:
+        if adaptive_reference_sampling or switch_start_ratio or loss_sampler is not None or foot_reward is not None:
             # 多个进程共享日志，换行符与记录一起写入，避免两条统计粘在同一行。
             print(json.dumps(dict(sampling_worker_seed=seed, restarts=restarts,
                                   switch_restarts=switch_restarts, switch_leads=switch_leads,
                                   speed_stages=speed_stats, collected=collected,
                                   prioritized_restarts=restarted_from_difficulty,
-                                  visited_one_second_buckets=sum(int(np.count_nonzero(n)) for n in visits)),
+                                  visited_one_second_buckets=sum(int(np.count_nonzero(n)) for n in visits),
+                                  **(loss_sampler.summary() if loss_sampler is not None else {}),
+                                  **(dict(foot_reward_frames=foot_reward.reward_frames,
+                                          weighted_landing_events=foot_reward.events)
+                                     if foot_reward is not None else {})),
                              separators=(",", ":")) + "\n", end="", flush=True)
         conn.close()
 
@@ -753,11 +899,11 @@ class Agent(nn.Module):
 class TinySonicAgent(nn.Module):
     """MOZI 在环境内叠加下一拍参考角，策略只输出残差，避免重复叠加。"""
 
-    def __init__(self):
+    def __init__(self, foot_error=False, *, route_error=False, wider=False):
         super().__init__()
-        self.actor = DualEncoder(LOCAL_FRAME * len(HISTORY_OFFSETS),
-                                 LOCAL_GOAL * len(REFERENCE_OFFSETS), JOINT_COUNT)
-        self.critic = mlp(LOCAL_OBS, 256, 128, 1)
+        extra = FOOT_ERROR_DIM * foot_error + ROUTE_ERROR_DIM * route_error
+        self.actor = DualEncoder(LOCAL_PROPRIO + extra, LOCAL_GOAL * len(REFERENCE_OFFSETS), JOINT_COUNT, wider=wider)
+        self.critic = mlp(LOCAL_OBS + extra, 256, 128, 1)
         self.log_std = nn.Parameter(torch.full((JOINT_COUNT,), -2.2))
 
     def distribution(self, x):
@@ -768,6 +914,14 @@ class TinySonicAgent(nn.Module):
 
 
 def agent_factory(layout, obs_size):
+    if layout in ROUTE_ERROR_LAYOUTS:
+        if obs_size != LOCAL_OBS + ROUTE_ERROR_DIM:
+            raise ValueError("路线误差策略的观测维度不匹配")
+        return partial(TinySonicAgent, route_error=True, wider=layout == WIDE_ROUTE_ERROR_LAYOUT)
+    if layout == FOOT_ERROR_LAYOUT:
+        if obs_size != LOCAL_OBS + FOOT_ERROR_DIM:
+            raise ValueError("足端误差策略的观测维度不匹配")
+        return partial(TinySonicAgent, foot_error=True)
     if layout == TINY_SONIC_LAYOUT:
         if obs_size != LOCAL_OBS:
             raise ValueError("Tiny SONIC 需要 MOZI 的局部状态与动作参考")
@@ -780,23 +934,28 @@ _evaluation = None
 
 def _init_evaluation(upstream, clips, state, obs_size, full_rollout, local=False, layout=None,
                      plastic_flex="rigid", flex_seed=42, actuator="position", contact_reset=False,
-                     leg_command_speed=None):
+                     leg_command_speed=None, contact_observation="truth", contact_model=None):
     global _evaluation
     agent = agent_factory(layout, obs_size)().eval()
     agent.load_state_dict(state)
     _evaluation = (Scene(upstream, actuator=actuator, contact_reset=contact_reset,
                          leg_command_speed=leg_command_speed), clips, agent,
-                   full_rollout, local, plastic_flex, flex_seed)
+                   full_rollout, local, plastic_flex, flex_seed, layout, contact_observation, contact_model)
 
 
 @torch.inference_mode()
 def _evaluate(index):
-    scene, clips, agent, full_rollout, local, plastic_flex, flex_seed = _evaluation
+    scene, clips, agent, full_rollout, local, plastic_flex, flex_seed, layout, contact_observation, contact_model = _evaluation
     clip = clips[index]
     output = {}
     for name in ("baseline", "policy"):
         cls = LocalEpisode if local and name == "policy" else Episode
         episode = cls(scene, plastic_flex=plastic_flex, flex_seed=case_seed(flex_seed, clip.name, 0))
+        episode.observe_foot_error = name == "policy" and layout == FOOT_ERROR_LAYOUT
+        episode.observe_route_error = name == "policy" and layout in ROUTE_ERROR_LAYOUTS
+        if name == "policy":
+            episode.contact_observation = contact_observation
+            episode.contact_model = contact_model
         obs = episode.reset(clip, 0)
         failure = None
         first_failure_tick = None
@@ -851,8 +1010,19 @@ def main():
     cli.add_argument("checkpoint", type=Path)
     cli.add_argument("--upstream", type=Path, required=True)
     cli.add_argument("--report", type=Path)
+    cli.add_argument("--gravity-compensation", action=argparse.BooleanOptionalAction, default=None,
+                     help="在 BAM 局部跟踪中加入基于计划支撑的重力前馈")
+    cli.add_argument("--residual-scale", type=float, help="支撑修正前的网络残差比例，默认 1")
+    cli.add_argument("--dynamic-gravity", action="store_true", help="按当前虚拟竖直载荷渐变分配重力前馈")
+    cli.add_argument("--load-model", type=Path, help="连续载荷回归器，区别于虚拟触地分类器")
+    cli.add_argument("--dynamic-gain", type=float, help="新开动态补偿训练默认 0.25，网络残差始终为原幅度")
+    cli.add_argument("--contact-observation", choices=CONTACT_MODES, default="truth",
+                     help="训练时选择足底接触真值、屏蔽或虚拟触地概率")
+    cli.add_argument("--contact-model", type=Path, help="虚拟触地估计器权重")
     cli.add_argument("--follow", choices=("world", "local"), default="world")
-    cli.add_argument("--policy", choices=("mlp", "tiny-sonic"), default="mlp",
+    cli.add_argument("--policy", choices=("mlp", "tiny-sonic", "tiny-sonic-foot-error", "tiny-sonic-route-error",
+                                         "tiny-sonic-wide-route-error"),
+                     default="mlp",
                      help="选择 MOZI 单路基线或 Tiny SONIC 双编码器")
     cli.add_argument("--snapshot-every", type=int, default=0,
                      help="每隔指定轮数单独保留权重，包括初始和末轮。0 表示关闭")
@@ -863,6 +1033,7 @@ def main():
     cli.add_argument("--workers", type=int, default=12)
     cli.add_argument("--per-worker", type=int, default=6)
     cli.add_argument("--updates", type=int, default=100)
+    cli.add_argument("--step-turn", action="store_true", help="急转分步并按虚拟载荷渐放摆动腿")
     cli.add_argument("--horizon", type=int, default=48)
     cli.add_argument("--episode-ticks", type=int, default=160)
     cli.add_argument("--assistance-updates", type=int, default=0,
@@ -880,8 +1051,16 @@ def main():
                      default="off", help="plant 评估承重脚扭转，sweep 奖励单支撑时机身越过承重脚")
     cli.add_argument("--rate-tracking-reward", action="store_true",
                      help="penalize local planar and yaw rate errors near the acceptance thresholds during training")
+    cli.add_argument("--route-recovery-reward", action="store_true",
+                     help="训练时惩罚累计路线和航向误差")
     cli.add_argument("--adaptive-reference-sampling", action="store_true",
                      help="revisit measured difficult one-second intervals from the training clips")
+    cli.add_argument("--tracking-loss-sampling", action="store_true",
+                     help="从训练片段首次失跟前复位，失跟时继续训练恢复")
+    cli.add_argument("--tracking-loss-bank", type=Path,
+                     help="所有 worker 共享的训练集首次失跟样本文件")
+    cli.add_argument("--foot-loading-reward", choices=("off", "landing", "support"), default="off",
+                     help="使用仿真反力训练承重落点或支撑防滑")
     cli.add_argument("--switch-start-ratio", type=float, default=0.,
                      help="从换脚速度突变附近起步的概率，仅改变训练采样")
     cli.add_argument("--switch-speed-curriculum", action="store_true",
@@ -954,8 +1133,11 @@ def main():
         cli.error("--leg-command-speed 须为有限正数")
     if args.flex_seed < 0:
         cli.error("flex seed must be nonnegative")
-    if args.policy == "tiny-sonic" and args.follow != "local":
+    if args.policy != "mlp" and args.follow != "local":
         cli.error("Tiny SONIC 需要 --follow local")
+    if args.route_recovery_reward and (args.mode != "train" or args.policy not in (
+            "tiny-sonic-route-error", "tiny-sonic-wide-route-error")):
+        cli.error("--route-recovery-reward 仅用于 tiny-sonic-route-error 训练")
     if args.snapshot_every < 0 or (args.snapshot_every and args.mode != "train"):
         cli.error("仅训练时可设置正数快照间隔")
     if min(args.workers, args.per_worker, args.episode_ticks) < 1:
@@ -968,6 +1150,13 @@ def main():
         cli.error("摆腿奖励需同时启用 --transfer-reward")
     if args.progress_reward and args.turning_reward:
         cli.error("半秒位移奖励和八帧转向奖励只能选一种")
+    if args.tracking_loss_sampling and (args.adaptive_reference_sampling or args.switch_start_ratio):
+        cli.error("首次失跟采样不能和其他复位课程叠加")
+    if args.tracking_loss_bank is not None and not args.tracking_loss_sampling:
+        cli.error("共享失跟样本需要开启首次失跟采样")
+    if ((args.tracking_loss_sampling or args.foot_loading_reward != "off")
+            and (args.mode != "train" or args.follow != "local" or args.assistance_updates)):
+        cli.error("首次失跟采样与承重奖励要求零辅助局部训练")
     if ((args.rate_tracking_reward or args.adaptive_reference_sampling or args.support_reward
          or args.transfer_reward or args.progress_reward or args.turning_reward)
             and (args.mode != "train" or args.follow != "local")):
@@ -978,16 +1167,64 @@ def main():
         cli.error("learning rate must be positive and no greater than 0.01")
     upstream = pinned("mozi_rl", args.upstream)
     clips, digest = load_clips(args.refs, args.expected)
+    tracking_loss_bank = tracking_loss_bank_hash = None
+    if args.tracking_loss_bank is not None:
+        from .mozi_failure_sampling import load_tracking_loss_bank
+        tracking_loss_bank, tracking_loss_bank_hash = load_tracking_loss_bank(args.tracking_loss_bank, clips, digest)
     has_stance = clips[0].stance is not None
     if args.contact_reset and not has_stance:
         cli.error("contact reset requires a stance reference")
     obs_size = OBS + CONTACT_OBS if has_stance else OBS
     layout = STANCE_LAYOUT if has_stance else LAYOUT
     local = args.follow == "local"
+    saved = (torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+             if args.resume or args.mode == "evaluate" else None)
+    dynamic = args.dynamic_gravity or bool((saved or {}).get("training_actuator", {}).get("dynamic_gravity"))
+    step_turn = args.step_turn or bool((saved or {}).get("training_actuator", {}).get("step_turn"))
+    if step_turn and not (dynamic and local and args.sole_targets and args.quiet_legs and args.leg_command_speed):
+        cli.error("分步转身要求虚拟载荷、局部跟踪、足底目标、支撑控制和腿部限速")
+    if dynamic and (args.gravity_compensation is False or not args.load_model):
+        cli.error("动态重力补偿需要 --load-model 且不能关闭补偿")
+    gravity, scale = settings(saved, True if dynamic else args.gravity_compensation, args.residual_scale)
+    load_model = LoadModel.load(args.load_model) if args.load_model else None
+    strength = (.25 if dynamic and saved is None and args.dynamic_gain is None
+                else dynamic_gain(saved, args.dynamic_gain))
+    if not dynamic and args.dynamic_gain is not None:
+        cli.error("--dynamic-gain 仅用于动态补偿")
+    if dynamic != (load_model is not None) or (dynamic and scale != 1.):
+        cli.error("仅动态重力补偿使用 --load-model，且必须保留完整网络残差")
+    if saved is not None and checkpoint_load_model(saved, load_model) is not load_model:
+        cli.error("不能在复验或续训时切换动态重力补偿")
+    if dynamic and args.mode == "train" and args.contact_observation != "virtual":
+        cli.error("动态重力补偿训练需使用 --contact-observation virtual")
+    if (gravity or scale != 1.) and not local:
+        cli.error("重力前馈和残差缩放需要 --follow local")
+    if gravity and (args.actuator == "position" or not has_stance):
+        cli.error("重力前馈需要 BAM 及支撑标注")
+    contact_model = ContactModel.load(args.contact_model) if args.contact_model else None
+    if args.mode == "train":
+        if VARIANT == "v2-visual":
+            cli.error("纯外观版仅供对照，训练请使用 V2 物理版")
+        check_contact_model(args.contact_observation, contact_model, args.actuator)
+        if args.contact_observation != "truth" and not local:
+            cli.error("虚拟触地或屏蔽接触需要 --follow local")
+        if args.resume:
+            state = saved
+            check_resume(state)
+            if checkpoint_contact_mode(state, contact_model, args.actuator) != args.contact_observation:
+                cli.error("续训时必须使用原来的接触观测来源")
+            if state.get("training_actuator", {}).get("route_recovery_reward", False) != args.route_recovery_reward:
+                cli.error("续训时必须使用原来的路线奖励设置")
     if local:
         prepare_local_commands(upstream, clips)
         layout = TINY_SONIC_LAYOUT if args.policy == "tiny-sonic" else LOCAL_LAYOUT
         obs_size = LOCAL_OBS
+        if args.policy == "tiny-sonic-foot-error":
+            layout = FOOT_ERROR_LAYOUT
+            obs_size += FOOT_ERROR_DIM
+        elif args.policy in ("tiny-sonic-route-error", "tiny-sonic-wide-route-error"):
+            layout = WIDE_ROUTE_ERROR_LAYOUT if args.policy == "tiny-sonic-wide-route-error" else ROUTE_ERROR_LAYOUT
+            obs_size += ROUTE_ERROR_DIM
     targets_hash = None
     if args.sole_targets:
         if not local:
@@ -1009,6 +1246,14 @@ def main():
                                    brake_balance=args.brake_balance,
                                    preview_radius=args.transfer_preview_radius,
                                    still_heading=args.still_heading, reduce_roll=args.reduce_ankle_roll)
+    if step_turn:
+        from .mozi_step_turn import prepare_step_turn
+        scene = Scene(upstream)
+        for clip in clips:
+            print(clip.name, prepare_step_turn(scene, clip, args.leg_command_speed), flush=True)
+    if gravity and not dynamic:
+        prepare_gravity(Scene(upstream, actuator="bam"), clips, LIMIT)
+    clips = [configured(clip, (gravity, scale), load_model, strength) for clip in clips]
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
     if args.mode == "train":
@@ -1022,10 +1267,12 @@ def main():
               f"assistance_updates={args.assistance_updates} horizon={args.horizon} follow={args.follow} "
               f"rate_tracking_reward={args.rate_tracking_reward} support_reward={args.support_reward} "
               f"transfer_reward={args.transfer_reward} swing_reward={args.swing_reward} progress_reward={args.progress_reward} "
-              f"turning_reward={args.turning_reward} yaw_compensation={args.yaw_compensation} "
+              f"turning_reward={args.turning_reward} route_recovery_reward={args.route_recovery_reward} "
+              f"yaw_compensation={args.yaw_compensation} "
               f"ankle_speed={args.ankle_speed} still_heading={args.still_heading} "
               f"reduce_ankle_roll={args.reduce_ankle_roll} "
               f"adaptive_reference_sampling={args.adaptive_reference_sampling} "
+              f"tracking_loss_sampling={args.tracking_loss_sampling} foot_loading_reward={args.foot_loading_reward} "
               f"switch_start_ratio={args.switch_start_ratio}", flush=True)
         env = ParallelEnv(upstream, clips, args.workers, args.per_worker, args.seed, args.episode_ticks,
                           args.assistance_updates * args.horizon, local=local,
@@ -1039,17 +1286,32 @@ def main():
                                             switch_speed_ticks=args.updates * args.horizon if args.switch_speed_curriculum else 0,
                                             plastic_flex=args.plastic_flex, flex_seed=args.flex_seed,
                                             actuator=args.actuator, contact_reset=args.contact_reset,
-                                            leg_command_speed=args.leg_command_speed))
+                                            leg_command_speed=args.leg_command_speed,
+                                            observation_layout=layout, contact_observation=args.contact_observation,
+                                            contact_model=contact_model,
+                                            route_recovery_reward=args.route_recovery_reward,
+                                            tracking_loss_sampling=args.tracking_loss_sampling,
+                                            foot_loading_reward=args.foot_loading_reward,
+                                            tracking_loss_bank=tracking_loss_bank))
         try:
             train(env, (), args.checkpoint, updates=args.updates, horizon=args.horizon,
                   minibatch=512, seed=args.seed, lr=args.lr, agent_factory=agent_factory(layout, obs_size),
                   snapshot_every=args.snapshot_every,
                   training_actuator=dict(describe_actuator(upstream, args.actuator, args.flex_seed),
+                                         gravity_compensation=gravity, residual_scale=scale,
+                                         dynamic_gravity=dynamic, load_model_sha256=load_model.digest if dynamic else None,
+                                         dynamic_gain=strength, step_turn=step_turn,
+                                         contact_observation=args.contact_observation,
+                                         contact_model_sha256=(contact_model.digest if args.contact_observation == "virtual" else None),
                                          contact_reset=args.contact_reset, targets_sha256=targets_hash,
                                          reset_from_targets=args.reset_from_targets,
                                          support_reward=args.support_reward, transfer_reward=args.transfer_reward,
                                          swing_reward=args.swing_reward,
                                          progress_reward=args.progress_reward, turning_reward=args.turning_reward,
+                                         route_recovery_reward=args.route_recovery_reward,
+                                         tracking_loss_sampling=args.tracking_loss_sampling,
+                                         tracking_loss_bank_sha256=tracking_loss_bank_hash,
+                                         foot_loading_reward=args.foot_loading_reward,
                                          quiet_legs=args.quiet_legs, transfer_lead=args.transfer_lead,
                                          stop_preview=args.stop_preview, yaw_compensation=args.yaw_compensation,
                                          ankle_speed=args.ankle_speed,
@@ -1074,14 +1336,16 @@ def main():
     else:
         if args.report is None:
             cli.error("evaluate requires --report")
-        checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        checkpoint = saved
         if (checkpoint["layout"], checkpoint["clips_sha256"]) != (layout, digest):
             raise ValueError("checkpoint does not match the reference library")
+        contact_observation = checkpoint_contact_mode(checkpoint, contact_model, args.actuator)
         results = {}
         with ProcessPoolExecutor(max_workers=args.workers, initializer=_init_evaluation,
                                  initargs=(upstream, clips, checkpoint["agent"], obs_size, args.full_rollout,
                                            local, layout, args.plastic_flex, args.flex_seed, args.actuator,
-                                           args.contact_reset, args.leg_command_speed)) as pool:
+                                           args.contact_reset, args.leg_command_speed, contact_observation,
+                                           contact_model)) as pool:
             jobs = [pool.submit(_evaluate, i) for i in range(len(clips))]
             for future in as_completed(jobs):
                 name, result = future.result()
@@ -1100,6 +1364,11 @@ def main():
                                  simulated_seconds=sum(row["simulated_seconds"] for row in records),
                                  total_seconds=sum(row["seconds"] for row in records))
         report = dict(layout=layout, clips_sha256=digest, updates=checkpoint["updates"],
+                      trained_robot=checkpoint.get("training_actuator", {}).get("robot_id", "legacy-unspecified"),
+                      gravity_compensation=gravity, residual_scale=scale,
+                      dynamic_gravity=dynamic, load_model_sha256=load_model.digest if dynamic else None,
+                      dynamic_gain=strength, step_turn=step_turn,
+                      contact_observation=contact_observation,
                       targets_sha256=targets_hash, leg_command_speed=args.leg_command_speed,
                       reset_from_targets=args.reset_from_targets,
                       quiet_legs=args.quiet_legs, transfer_lead=args.transfer_lead,

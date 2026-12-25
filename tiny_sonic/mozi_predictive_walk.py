@@ -321,9 +321,23 @@ class Lookahead:
         if protect_head_clearance:
             self.head_position = _sensor(model, "predict_head_position")
             self.head_quaternion = _sensor(model, "predict_head_quaternion")
-            mesh = model.geom("head_collision").dataid.item()
-            first, count = model.mesh_vertadr[mesh], model.mesh_vertnum[mesh]
-            self.head_vertices = model.mesh_vert[first:first + count].T.copy()
+            # 头部传感器以原碰撞网格为坐标系，合并新头盔、面罩与耳翼的边界。
+            ref = model.geom("head_collision")
+            def rotation(geom):
+                mat = np.empty(9)
+                mj.mju_quat2Mat(mat, geom.quat)
+                return mat.reshape(3, 3)
+            points = []
+            for i in np.flatnonzero((model.geom_bodyid == ref.bodyid.item()) & (model.geom_contype != 0)):
+                geom = model.geom(int(i))
+                mesh = geom.dataid.item()
+                if geom.type.item() != mj.mjtGeom.mjGEOM_MESH:
+                    continue
+                first, count = model.mesh_vertadr[mesh], model.mesh_vertnum[mesh]
+                xyz = model.mesh_vert[first:first + count]
+                points.append(xyz if i == ref.id else
+                              (xyz @ rotation(geom).T + geom.pos - ref.pos) @ rotation(ref))
+            self.head_vertices = np.concatenate(points).T.copy()
         body_sensors = [model.sensor(i).name for i in range(model.nsensor)
                         if model.sensor(i).name.startswith(BODY_CONTACT_PREFIX)]
         self.body_contacts = np.array([_sensor(model, name)[0] for name in body_sensors], dtype=int)

@@ -9,6 +9,7 @@ import numpy as np
 
 from .mozi_jump import SIDES, BOX_NAMES, _contacts, _platform_scene, _reset_on_source
 from .mozi_jump_onnx import DT, SUBSTEPS, HZ, reference_blocks
+from .mozi_robot import VARIANT, metadata
 from .upstream import PINS, pinned
 
 LAYOUT = "mozi-gap-track-v2"
@@ -26,6 +27,8 @@ OBS = PROP + 5 * (N + 2) + 1
 META = dict(layout=LAYOUT, joints=",".join(JOINTS), control_hz=str(HZ), residual_limit_rad=str(LIMIT),
             history="measured_minus_reference")
 RECORD_META = dict(**META, upstream=PINS["mozi_rl"][1], mujoco=mj.__version__)
+if VARIANT != "v1":
+    RECORD_META.update(metadata())
 STATE = 6 + 2 * N
 
 
